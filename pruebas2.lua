@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PILOTO AÉREO PARABÓLICO V14.1 (BOTÓN DISCRETO SUBIR AL TECHO + ANCLA FIJA)
+-- PILOTO AÉREO PARABÓLICO V14.2 (SUBIR BORDE CERCANO 10S + RETORNO AL PUNTO INICIAL)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -56,6 +56,9 @@ local Config = {
     RubberbandDetectDist = 12,
     PostRubberWaitTime = 0.35,
 
+    -- Subida manual al borde más cercano (límite 10s automático)
+    ClimbToRoofTimeout = 10.0,
+
     -- Radar Forense (Missile, Spit, BlightSpit, Boulder, AcidPool, StalkerSlash)
     AutoDodgeObjects = true,
     BossExtraHeight = 8,
@@ -69,6 +72,7 @@ local Config = {
 
     -- Poder 5 ("Anulación del Sistema") vinculado al Reloj de Noche Larga
     AutoWeaponCycle = true,
+    Weapon2Mode = "NightOnly",       -- "NightOnly" (solo de noche con Poder 5) o "Always" (todo el tiempo con Poder 5)
     Power5Mode = "EternalNightStop", -- "EternalNightStop" o "TimerFixed"
     TimeCheckInterval = 1.0,
     TimeStopDelay = 15,
@@ -78,15 +82,15 @@ local Config = {
 }
 
 local State = {
-    AnchorOrigin = nil,         -- Punto inicial FIJO en el techo (nunca deriva al borde)
+    AnchorOrigin = nil,         -- Punto inicial FIJO en el techo (siempre vuelve aquí tras rubber)
     StartOrigin = nil,
     RoofPart = nil,
-    SavedRoofTopPos = nil,      -- Guarda el centro superior del techo (Tile_120)
-    ClimbRoofTarget = nil,      -- Destino para el botón discreto "Subir"
+    ClimbRoofTarget = nil,      -- Borde superior de la caja Tile_120 más cercana
+    ClimbStartTime = 0,         -- Marca de tiempo para auto-stop de 10 segundos
     Waypoints = {},
     CurrentWpIndex = 1,
     LastRealPos = nil,
-    Phase = "Idle",             -- "ClimbingInPlace", "Advancing", "Pattern", "ReturningToRoof", "SteppingOnRoof", "RubberCooldown", "ClimbToRoof_Up", "ClimbToRoof_Move", "ClimbToRoof_Land"
+    Phase = "Idle",             -- "ReturningToStart", "ClimbingInPlace", "Advancing", "Pattern", "ReturningToRoof", "SteppingOnRoof", "RubberCooldown", "ClimbToRoof_Up", "ClimbToRoof_Move", "ClimbToRoof_Land"
     AirStartTime = 0,
     LastJumpPulse = 0,
     GroundedConfirmedSince = nil,
@@ -122,19 +126,20 @@ local DIRECTION_VECTORS = {
     OESTE = Vector3.new(-1, 0, 0)
 }
 
+-- Referencia adelantada para sincronizar el botón Subir/Stop
+local updateClimbButtonVisual = nil
+
 -- ==============================================================================
--- 1. VISUALIZADOR Y LOCALIZADOR DEL TECHO (APARTMENTBROKEN.COLLISION.TILE_120)
+-- 1. VISUALIZADOR Y LOCALIZADOR DEL BORDE MÁS CERCANO DE TILE_120
 -- ==============================================================================
 
-local function findApartmentRoofCenter()
-    if State.SavedRoofTopPos then
-        return State.SavedRoofTopPos
-    end
+local function findNearestApartmentRoofEdge(fromPos)
     local tilesFolder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Tiles")
     if not tilesFolder then return nil end
 
-    local bestPart = nil
-    local highestY = -math.huge
+    local bestTarget = nil
+    local minHorizDist = math.huge
+
     for _, desc in ipairs(tilesFolder:GetDescendants()) do
         if desc:IsA("BasePart") then
             local isBuildingBox = (desc.Name == "Tile_120")
@@ -143,22 +148,46 @@ local function findApartmentRoofCenter()
                 and (desc.Size.X >= 50 and desc.Size.Z >= 50)
 
             if isBuildingBox then
-                local topY = desc.Position.Y + (desc.Size.Y * 0.5)
-                if topY > highestY then
-                    highestY = topY
-                    bestPart = desc
+                local cf = desc.CFrame
+                local halfX = desc.Size.X * 0.5
+                local halfZ = desc.Size.Z * 0.5
+                local topLocalY = desc.Size.Y * 0.5
+
+                -- Convertir tu posición al espacio local de esta caja Tile_120
+                local rel = cf:PointToObjectSpace(fromPos)
+
+                -- Punto más cercano en el perímetro de la caja
+                local clampedX = math.clamp(rel.X, -halfX, halfX)
+                local clampedZ = math.clamp(rel.Z, -halfZ, halfZ)
+
+                -- Si ya estuvieras dentro en XZ, proyectar al borde más cercano
+                if math.abs(rel.X) < halfX and math.abs(rel.Z) < halfZ then
+                    local distX = halfX - math.abs(rel.X)
+                    local distZ = halfZ - math.abs(rel.Z)
+                    if distX < distZ then
+                        clampedX = (rel.X >= 0) and halfX or -halfX
+                    else
+                        clampedZ = (rel.Z >= 0) and halfZ or -halfZ
+                    end
+                end
+
+                -- Meter 5 studs hacia adentro del borde para asegurar pisada firme sobre el techo
+                local insetX = clampedX - (math.sign(clampedX) * math.min(5.0, halfX * 0.2))
+                local insetZ = clampedZ - (math.sign(clampedZ) * math.min(5.0, halfZ * 0.2))
+
+                local worldEdgePos = cf:PointToWorldSpace(Vector3.new(insetX, topLocalY + 3.0, insetZ))
+                local horizDist = (Vector3.new(worldEdgePos.X, 0, worldEdgePos.Z) - Vector3.new(fromPos.X, 0, fromPos.Z)).Magnitude
+
+                if horizDist < minHorizDist then
+                    minHorizDist = horizDist
+                    bestTarget = worldEdgePos
+                    State.RoofPart = desc
                 end
             end
         end
     end
 
-    if bestPart then
-        State.RoofPart = bestPart
-        local topPos = Vector3.new(bestPart.Position.X, bestPart.Position.Y + (bestPart.Size.Y * 0.5) + 3.0, bestPart.Position.Z)
-        State.SavedRoofTopPos = topPos
-        return topPos
-    end
-    return nil
+    return bestTarget
 end
 
 local function setApartmentBoxesVisible(show)
@@ -174,8 +203,6 @@ local function setApartmentBoxesVisible(show)
                 and (desc.Size.X >= 50 and desc.Size.Z >= 50)
 
             if isBuildingBox then
-                local topPos = Vector3.new(desc.Position.X, desc.Position.Y + (desc.Size.Y * 0.5) + 3.0, desc.Position.Z)
-                State.SavedRoofTopPos = topPos
                 State.RoofPart = desc
 
                 if show then
@@ -214,7 +241,6 @@ if Config.ShowApartmentBoxDefault then
     task.spawn(function()
         task.wait(0.3)
         setApartmentBoxesVisible(true)
-        findApartmentRoofCenter()
     end)
 end
 
@@ -558,7 +584,7 @@ local function buildPatternWaypoints(anchorPos)
 end
 
 -- ==============================================================================
--- 5. CICLO ESTRICTO: ARMA 2 AL DETENERSE RELOJ -> PODER 5 -> REVISAR RELOJ / UNEQUIP
+-- 5. CICLO ESTRICTO: ARMA 2 (SOLO DE NOCHE O TODO EL TIEMPO) + PODER 5
 -- ==============================================================================
 
 local function pressNumberKey(num)
@@ -767,6 +793,9 @@ task.spawn(function()
         if Config.Power5Mode == "EternalNightStop" then
             if not curSec then
                 State.Power5StatusText = "Buscando reloj Survived..."
+                if Config.Weapon2Mode == "Always" then
+                    equipSlot2Only()
+                end
                 continue
             end
 
@@ -811,9 +840,14 @@ task.spawn(function()
 
                         local checkAfterCast = getSurvivalTimeSecondsAndLabel()
                         if checkAfterCast and math.abs(checkAfterCast - curSec) >= 0.01 then
-                            unequipSlot2OnceIfEquipped()
-                            didUnequipOnRunStart = true
-                            State.Power5StatusText = "Reloj corriendo: Arma 2 liberada"
+                            if Config.Weapon2Mode == "NightOnly" then
+                                unequipSlot2OnceIfEquipped()
+                                didUnequipOnRunStart = true
+                                State.Power5StatusText = "Reloj corriendo: Arma 2 liberada"
+                            else
+                                equipSlot2Only()
+                                State.Power5StatusText = "Reloj corriendo: Arma 2 activa"
+                            end
                             break
                         end
 
@@ -841,19 +875,35 @@ task.spawn(function()
                         if clockStartedDuringCd then
                             local nowClock = getSurvivalTimeSecondsAndLabel()
                             if nowClock and math.abs(nowClock - curSec) >= 0.01 then
-                                unequipSlot2OnceIfEquipped()
-                                didUnequipOnRunStart = true
-                                State.Power5StatusText = "Reloj corriendo: Arma 2 liberada"
+                                if Config.Weapon2Mode == "NightOnly" then
+                                    unequipSlot2OnceIfEquipped()
+                                    didUnequipOnRunStart = true
+                                    State.Power5StatusText = "Reloj corriendo: Arma 2 liberada"
+                                else
+                                    equipSlot2Only()
+                                    State.Power5StatusText = "Reloj corriendo: Arma 2 activa"
+                                end
                             end
                             break
                         end
                     end
                 else
-                    if not didUnequipOnRunStart then
-                        unequipSlot2OnceIfEquipped()
-                        didUnequipOnRunStart = true
+                    -- Reloj corriendo (Día / Post-Noche)
+                    if Config.Weapon2Mode == "NightOnly" then
+                        if not didUnequipOnRunStart then
+                            unequipSlot2OnceIfEquipped()
+                            didUnequipOnRunStart = true
+                        end
+                        State.Power5StatusText = string.format("Tiempo corriendo (%s) - Solo Noche", labelStr)
+                    else
+                        didUnequipOnRunStart = false
+                        equipSlot2Only()
+                        State.Power5StatusText = string.format("Tiempo corriendo (%s) - Arma 2 Siempre", labelStr)
                     end
-                    State.Power5StatusText = string.format("Tiempo corriendo (%s) - Libre", labelStr)
+                end
+            else
+                if Config.Weapon2Mode == "Always" then
+                    equipSlot2Only()
                 end
             end
 
@@ -878,7 +928,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 6. FÍSICA PARABÓLICA V14.1 (SALTO VERTICAL + SUBIR AL TECHO + LIBERACIÓN)
+-- 6. FÍSICA PARABÓLICA V14.2 (SUBIR BORDE 10S + RETORNO AL PUNTO INICIAL)
 -- ==============================================================================
 
 local function resetPhysicsCompletely()
@@ -886,6 +936,7 @@ local function resetPhysicsCompletely()
     State.AnchorOrigin = nil
     State.StartOrigin = nil
     State.ClimbRoofTarget = nil
+    State.ClimbStartTime = 0
     State.LastRealPos = nil
     State.GroundedConfirmedSince = nil
     State.DodgeOffset = Vector3.zero
@@ -893,6 +944,10 @@ local function resetPhysicsCompletely()
     State.WallSideDodge = Vector3.zero
     State.IsBurstDodging = false
     State.DodgeUntil = 0
+
+    if updateClimbButtonVisual then
+        updateClimbButtonVisual(false, 0)
+    end
 
     local char = lp.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -941,21 +996,36 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     local now = tick()
 
     -- ==========================================================================
-    -- MODO ESPECIAL DEL BOTÓN DISCRETO: SUBIR DESDE EL SUELO AL TECHO Y PARAR
+    -- MODO ESPECIAL: SUBIR AL BORDE DE LA CAJA MÁS CERCANA (AUTO-STOP EN 10 SEG)
     -- ==========================================================================
     if State.Phase == "ClimbToRoof_Up" or State.Phase == "ClimbToRoof_Move" or State.Phase == "ClimbToRoof_Land" then
-        local roofDest = State.ClimbRoofTarget or findApartmentRoofCenter()
-        if not roofDest then
+        local elapsedClimb = now - State.ClimbStartTime
+        local remainingClimb = math.max(0, Config.ClimbToRoofTimeout - elapsedClimb)
+
+        if updateClimbButtonVisual then
+            updateClimbButtonVisual(true, remainingClimb)
+        end
+
+        -- Auto-Stop si pasaron más de 10 segundos sin presionar Stop
+        if elapsedClimb >= Config.ClimbToRoofTimeout then
             Config.Active = false
-            State.StatusText = "❌ No se encontró el techo Tile_120"
+            State.StatusText = "⏹️ Subida detenida automáticamente (10s)"
             resetPhysicsCompletely()
             return
         end
 
-        local clearAltitudeY = roofDest.Y + 14.0
+        local roofEdgeDest = State.ClimbRoofTarget or findNearestApartmentRoofEdge(root.Position)
+        if not roofEdgeDest then
+            Config.Active = false
+            State.StatusText = "❌ No se encontró el borde de ninguna caja cercana"
+            resetPhysicsCompletely()
+            return
+        end
+
+        local clearAltitudeY = roofEdgeDest.Y + 12.0
 
         if State.Phase == "ClimbToRoof_Up" then
-            State.StatusText = string.format("⬆️ Subiendo al techo (Altura Y: %.0f / %.0f)...", root.Position.Y, clearAltitudeY)
+            State.StatusText = string.format("⬆️ Subiendo al borde cercano (Y: %.0f/%.0f) [%.1fs]", root.Position.Y, clearAltitudeY, remainingClimb)
             local curVelY = root.AssemblyLinearVelocity.Y
             if (now - State.LastJumpPulse) >= 0.32 or curVelY < 18 then
                 State.LastJumpPulse = now
@@ -970,11 +1040,11 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             return
 
         elseif State.Phase == "ClimbToRoof_Move" then
-            local toRoofXZ = Vector3.new(roofDest.X - root.Position.X, 0, roofDest.Z - root.Position.Z)
-            local distXZ = toRoofXZ.Magnitude
-            State.StatusText = string.format("➡️ Yendo hacia el techo (faltan %.0f studs)...", distXZ)
+            local toEdgeXZ = Vector3.new(roofEdgeDest.X - root.Position.X, 0, roofEdgeDest.Z - root.Position.Z)
+            local distXZ = toEdgeXZ.Magnitude
+            State.StatusText = string.format("➡️ Entrando al borde del techo (%.0fm) [%.1fs]", distXZ, remainingClimb)
 
-            local horizVel = (distXZ > 1.0) and (toRoofXZ.Unit * 30.0) or Vector3.zero
+            local horizVel = (distXZ > 1.0) and (toEdgeXZ.Unit * 30.0) or Vector3.zero
             local curVelY = root.AssemblyLinearVelocity.Y
             if root.Position.Y < clearAltitudeY and ((now - State.LastJumpPulse) >= 0.35 or curVelY < 10) then
                 State.LastJumpPulse = now
@@ -987,20 +1057,20 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
                 root.CFrame = CFrame.lookAt(root.Position, root.Position + horizVel.Unit)
             end
 
-            if distXZ <= 3.5 then
+            if distXZ <= 3.0 then
                 State.Phase = "ClimbToRoof_Land"
             end
             return
 
         elseif State.Phase == "ClimbToRoof_Land" then
-            State.StatusText = "⬇️ Aterrizando en el techo..."
-            local toRoofXZ = Vector3.new(roofDest.X - root.Position.X, 0, roofDest.Z - root.Position.Z)
-            local horizVel = (toRoofXZ.Magnitude > 1.5) and (toRoofXZ.Unit * 12.0) or Vector3.zero
+            State.StatusText = string.format("⬇️ Pisando borde del techo... [%.1fs]", remainingClimb)
+            local toEdgeXZ = Vector3.new(roofEdgeDest.X - root.Position.X, 0, roofEdgeDest.Z - root.Position.Z)
+            local horizVel = (toEdgeXZ.Magnitude > 1.2) and (toEdgeXZ.Unit * 12.0) or Vector3.zero
             root.AssemblyLinearVelocity = Vector3.new(horizVel.X, math.min(root.AssemblyLinearVelocity.Y, -14), horizVel.Z)
 
-            if isActuallyStandingOnSolid(root, hum) and root.Position.Y >= (roofDest.Y - 4.0) then
+            if isActuallyStandingOnSolid(root, hum) and root.Position.Y >= (roofEdgeDest.Y - 4.5) then
                 Config.Active = false
-                State.StatusText = "✅ Llegaste al techo (Control libre)"
+                State.StatusText = "✅ Subiste al techo (Stop automático)"
                 resetPhysicsCompletely()
             end
             return
@@ -1013,7 +1083,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     if not State.AnchorOrigin then
         State.AnchorOrigin = root.Position
         State.StartOrigin = root.Position
-        State.SavedRoofTopPos = root.Position
         State.LastRealPos = root.Position
         refreshStaticFilter()
         refreshOverlapFilter()
@@ -1045,7 +1114,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             if heldFor >= Config.TouchRoofHoldTime then
                 State.LastRealPos = root.Position
                 State.GroundedConfirmedSince = nil
-                State.Phase = "ClimbingInPlace"
+                State.Phase = "ReturningToStart"
                 State.AirStartTime = now
                 State.LastJumpPulse = 0
                 buildPatternWaypoints(anchor)
@@ -1070,10 +1139,11 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     -- Fase 2: Espera tras rubberband
     if State.Phase == "RubberCooldown" then
         local rem = math.max(0, State.RubberWaitUntil - now)
-        State.StatusText = string.format("⏳ Rubberband (#%d): Despegando en %.2fs...", State.RubberbandCount, rem)
+        State.StatusText = string.format("⏳ Rubberband (#%d): Volviendo al punto en %.2fs...", State.RubberbandCount, rem)
         if now >= State.RubberWaitUntil then
             State.LastRealPos = root.Position
-            State.Phase = "ClimbingInPlace"
+            -- Tras cada rubber, primero camina un poco hacia el punto inicial antes de saltar y hacer piruetas
+            State.Phase = "ReturningToStart"
             State.AirStartTime = now
             State.LastJumpPulse = 0
             buildPatternWaypoints(anchor)
@@ -1105,6 +1175,29 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
 
     State.LastRealPos = root.Position
 
+    -- FASE NUEVA: CAMINAR HACIA EL PUNTO INICIAL (ANCHOR) DESPUÉS DEL RUBBER PARA NO QUEDARSE EN EL FILO
+    if State.Phase == "ReturningToStart" then
+        local toAnchorXZ = Vector3.new(anchor.X - root.Position.X, 0, anchor.Z - root.Position.Z)
+        local distToAnchor = toAnchorXZ.Magnitude
+        State.StatusText = string.format("🚶 Regresando al punto inicial (%.1fm)...", distToAnchor)
+
+        if distToAnchor <= 2.2 or (now - State.AirStartTime) >= 1.5 then
+            -- Ya está centrado en el punto inicial: ahora sí empieza el salto vertical y las piruetas
+            root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+            State.Phase = "ClimbingInPlace"
+            State.LastJumpPulse = 0
+            return
+        end
+
+        local walkVel = toAnchorXZ.Unit * 22.0
+        root.AssemblyLinearVelocity = Vector3.new(walkVel.X, root.AssemblyLinearVelocity.Y, walkVel.Z)
+        hum:Move(toAnchorXZ.Unit, false)
+        if walkVel.Magnitude > 1.0 then
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + walkVel.Unit)
+        end
+        return
+    end
+
     local targetWp = advanceDest
     local moveSpeed = State.IsBurstDodging and Config.DodgeBurstSpeed or Config.FlySpeed
     local bossBoost = State.HasBossActive and Config.BossExtraHeight or 0
@@ -1112,7 +1205,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
 
     -- FASE CLAVE: SALTAR RECTO HACIA ARRIBA EN EL PUNTO INICIAL ANTES DE AVANZAR
     if State.Phase == "ClimbingInPlace" then
-        State.StatusText = string.format("🛫 Subiendo vertical en sitio (Y:%.0f / %.0f)...", root.Position.Y, takeoffTargetY)
+        State.StatusText = string.format("🛫 Subiendo vertical en punto inicial (Y:%.0f / %.0f)...", root.Position.Y, takeoffTargetY)
 
         local toAnchorXZ = Vector3.new(anchor.X - root.Position.X, 0, anchor.Z - root.Position.Z)
         local centerVel = (toAnchorXZ.Magnitude > 0.5) and (toAnchorXZ.Unit * math.min(toAnchorXZ.Magnitude * 4, 14)) or Vector3.zero
@@ -1221,7 +1314,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
 end)
 
 -- ==============================================================================
--- 7. INTERFAZ GRÁFICA NATIVA ROBLOX (3 PESTAÑAS + BOTÓN DISCRETO SUBIR AL TECHO)
+-- 7. INTERFAZ GRÁFICA NATIVA ROBLOX (3 PESTAÑAS + BOTÓN DISCRETO SUBIR/STOP)
 -- ==============================================================================
 
 local GuiParent = gethui and gethui() or (CoreGui:FindFirstChild("RobloxGui") or lp:WaitForChild("PlayerGui"))
@@ -1239,7 +1332,7 @@ local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.35, 0)
 FloatBtn.BackgroundColor3 = Color3.fromRGB(20, 125, 175)
-FloatBtn.Text = "✈️\nV14.1"
+FloatBtn.Text = "✈️\nV14.2"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -1261,7 +1354,7 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 34)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 29, 40)
-TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V14.1 | SALTO VERTICAL EN SITIO + ANCLA FIJA"
+TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V14.2 | SUBIDA BORDE CERCANO + ANCLA FIJA"
 TitleBar.TextColor3 = Color3.fromRGB(0, 235, 255)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
@@ -1324,7 +1417,7 @@ ConfigPage.Size = UDim2.new(1, 0, 1, -74)
 ConfigPage.Position = UDim2.new(0, 0, 0, 74)
 ConfigPage.BackgroundTransparency = 1
 ConfigPage.BorderSizePixel = 0
-ConfigPage.CanvasSize = UDim2.new(0, 0, 0, 940)
+ConfigPage.CanvasSize = UDim2.new(0, 0, 0, 1000)
 ConfigPage.ScrollBarThickness = 5
 ConfigPage.Visible = false
 ConfigPage.Parent = MainFrame
@@ -1438,7 +1531,7 @@ task.spawn(function()
                 State.ActiveBossLabel,
                 Config.AutoDodgeObjects and "ON" or "OFF",
                 State.Power5StatusText,
-                Config.AutoWeaponCycle and "ON" or "OFF"
+                Config.AutoWeaponCycle and (Config.Weapon2Mode == "NightOnly" and "SOLO NOCHE" or "SIEMPRE") or "OFF"
             )
         end
     end
@@ -1471,7 +1564,6 @@ StartBtn.MouseButton1Click:Connect(function()
     if root then
         State.AnchorOrigin = root.Position
         State.StartOrigin = root.Position
-        State.SavedRoofTopPos = root.Position
         State.ClimbRoofTarget = nil
         State.LastRealPos = root.Position
         refreshStaticFilter()
@@ -1484,7 +1576,10 @@ StartBtn.MouseButton1Click:Connect(function()
         State.GroundedConfirmedSince = nil
         buildPatternWaypoints(State.AnchorOrigin)
         Config.Active = true
-        if Config.EquipSlot2Default then
+        if updateClimbButtonVisual then
+            updateClimbButtonVisual(false, 0)
+        end
+        if Config.AutoWeaponCycle and Config.Weapon2Mode == "Always" then
             equipSlot2Only()
         end
     end
@@ -1621,12 +1716,12 @@ DividerLine.BackgroundColor3 = Color3.fromRGB(40, 46, 60)
 DividerLine.BorderSizePixel = 0
 DividerLine.Parent = MainPage
 
--- Botón apartado, más pequeño y discreto para subir desde abajo hasta el techo
+-- Botón apartado, más pequeño y discreto: Subir al borde más cercano / Stop (Auto-stop 10s)
 local ClimbToRoofBtn = Instance.new("TextButton")
-ClimbToRoofBtn.Size = UDim2.new(0, 155, 0, 26)
-ClimbToRoofBtn.Position = UDim2.new(1, -165, 0, 369)
+ClimbToRoofBtn.Size = UDim2.new(0, 165, 0, 26)
+ClimbToRoofBtn.Position = UDim2.new(1, -175, 0, 369)
 ClimbToRoofBtn.BackgroundColor3 = Color3.fromRGB(36, 43, 58)
-ClimbToRoofBtn.Text = "⬆️ Subir al techo"
+ClimbToRoofBtn.Text = "⬆️ Subir / Stop"
 ClimbToRoofBtn.TextColor3 = Color3.fromRGB(175, 195, 215)
 ClimbToRoofBtn.TextSize = 9
 ClimbToRoofBtn.Font = Enum.Font.Gotham
@@ -1638,21 +1733,45 @@ ClimbStroke.Color = Color3.fromRGB(60, 72, 95)
 ClimbStroke.Thickness = 1
 ClimbStroke.Parent = ClimbToRoofBtn
 
+updateClimbButtonVisual = function(isClimbing, remSecs)
+    if isClimbing then
+        ClimbToRoofBtn.BackgroundColor3 = Color3.fromRGB(120, 45, 52)
+        ClimbToRoofBtn.TextColor3 = Color3.fromRGB(240, 220, 220)
+        ClimbToRoofBtn.Text = string.format("⏹️ Stop Subida (%.0fs)", math.ceil(remSecs))
+        ClimbStroke.Color = Color3.fromRGB(165, 65, 75)
+    else
+        ClimbToRoofBtn.BackgroundColor3 = Color3.fromRGB(36, 43, 58)
+        ClimbToRoofBtn.TextColor3 = Color3.fromRGB(175, 195, 215)
+        ClimbToRoofBtn.Text = "⬆️ Subir / Stop"
+        ClimbStroke.Color = Color3.fromRGB(60, 72, 95)
+    end
+end
+
 ClimbToRoofBtn.MouseButton1Click:Connect(function()
+    -- Si ya está subiendo, este mismo botón funciona como STOP manual
+    if Config.Active and State.Phase:find("ClimbToRoof", 1, true) then
+        Config.Active = false
+        State.StatusText = "⏹️ Subida detenida manualmente"
+        resetPhysicsCompletely()
+        return
+    end
+
     local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
     if not root then return end
 
-    local roofDest = findApartmentRoofCenter()
-    if not roofDest then
-        State.StatusText = "❌ No se detectó el techo (Tile_120)"
+    local nearestEdge = findNearestApartmentRoofEdge(root.Position)
+    if not nearestEdge then
+        State.StatusText = "❌ No hay ninguna caja Tile_120 cercana"
         return
     end
 
     refreshStaticFilter()
-    State.ClimbRoofTarget = roofDest
+    State.ClimbRoofTarget = nearestEdge
+    State.ClimbStartTime = tick()
     State.LastJumpPulse = 0
     State.Phase = "ClimbToRoof_Up"
     Config.Active = true
+    updateClimbButtonVisual(true, Config.ClimbToRoofTimeout)
 end)
 
 -- ==============================================================================
@@ -1736,12 +1855,12 @@ createStepper(RadarPage, 376, "⏱️ DURACIÓN DE ESQUIVA (SEGUNDOS)",
 )
 
 -- ==============================================================================
--- 10. PESTAÑA 3: CONFIGURACIÓN DE VUELO
+-- 10. PESTAÑA 3: CONFIGURACIÓN DE VUELO (INCLUYE MODO ARMA 2 NOCHE / SIEMPRE)
 -- ==============================================================================
 
 local AntiRubberModes = {
-    { Id = "WaitRubber",    Label = "🛡️ MODO: ESPERAR JALÓN Y SUBIR EN SITIO INICIAL",    Color = Color3.fromRGB(0, 130, 185) },
-    { Id = "ReturnAndStep", Label = "🛡️ MODO: RETORNAR Y PISAR TECHO ANTES DEL JALÓN",    Color = Color3.fromRGB(30, 150, 95) }
+    { Id = "WaitRubber",    Label = "🛡️ MODO: ESPERAR JALÓN Y VOLVER AL PUNTO INICIAL",  Color = Color3.fromRGB(0, 130, 185) },
+    { Id = "ReturnAndStep", Label = "🛡️ MODO: RETORNAR Y PISAR TECHO ANTES DEL JALÓN",  Color = Color3.fromRGB(30, 150, 95) }
 }
 local curRubberIdx = 1
 
@@ -1763,12 +1882,39 @@ AntiRubberBtn.MouseButton1Click:Connect(function()
     AntiRubberBtn.Text = m.Label
     AntiRubberBtn.BackgroundColor3 = m.Color
     State.AirStartTime = tick()
-    State.Phase = "ClimbingInPlace"
+    State.Phase = "ReturningToStart"
+end)
+
+-- Selector de Modo para Arma 2: Solo de Noche vs Todo el Tiempo (siempre respetando Poder 5)
+local Weapon2ModeBtn = Instance.new("TextButton")
+Weapon2ModeBtn.Size = UDim2.new(1, -24, 0, 36)
+Weapon2ModeBtn.Position = UDim2.new(0, 10, 0, 50)
+Weapon2ModeBtn.BackgroundColor3 = Color3.fromRGB(65, 85, 165)
+Weapon2ModeBtn.Text = "🔫 ARMA 2: SOLO DE NOCHE (ESPERANDO PODER 5)"
+Weapon2ModeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+Weapon2ModeBtn.TextSize = 9
+Weapon2ModeBtn.Font = Enum.Font.GothamBold
+Weapon2ModeBtn.Parent = ConfigPage
+Instance.new("UICorner", Weapon2ModeBtn).CornerRadius = UDim.new(0, 8)
+
+Weapon2ModeBtn.MouseButton1Click:Connect(function()
+    if Config.Weapon2Mode == "NightOnly" then
+        Config.Weapon2Mode = "Always"
+        Weapon2ModeBtn.BackgroundColor3 = Color3.fromRGB(30, 145, 95)
+        Weapon2ModeBtn.Text = "🔫 ARMA 2: TODO EL TIEMPO (ESPERANDO PODER 5)"
+        if Config.Active and Config.AutoWeaponCycle then
+            equipSlot2Only()
+        end
+    else
+        Config.Weapon2Mode = "NightOnly"
+        Weapon2ModeBtn.BackgroundColor3 = Color3.fromRGB(65, 85, 165)
+        Weapon2ModeBtn.Text = "🔫 ARMA 2: SOLO DE NOCHE (ESPERANDO PODER 5)"
+    end
 end)
 
 local AptBoxBtn = Instance.new("TextButton")
 AptBoxBtn.Size = UDim2.new(1, -24, 0, 34)
-AptBoxBtn.Position = UDim2.new(0, 10, 0, 50)
+AptBoxBtn.Position = UDim2.new(0, 10, 0, 92)
 AptBoxBtn.BackgroundColor3 = Color3.fromRGB(0, 145, 165)
 AptBoxBtn.Text = "🏢 VER CUADRADO DE EDIFICIO (APARTMENTBROKEN): ON"
 AptBoxBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
@@ -1784,14 +1930,14 @@ AptBoxBtn.MouseButton1Click:Connect(function()
     AptBoxBtn.Text = Config.ShowApartmentBoxDefault and "🏢 VER CUADRADO DE EDIFICIO (APARTMENTBROKEN): ON" or "🏢 VER CUADRADO DE EDIFICIO (APARTMENTBROKEN): OFF"
 end)
 
-createStepper(ConfigPage, 92, "🛫 SALTO VERTICAL EN SITIO ANTES DE AVANZAR",
+createStepper(ConfigPage, 134, "🛫 SALTO VERTICAL EN SITIO ANTES DE AVANZAR",
     function() return string.format("Actual: Sube +%d studs en vertical antes de moverse", Config.VerticalTakeoffStuds) end,
     function() Config.VerticalTakeoffStuds = math.max(8, Config.VerticalTakeoffStuds - 2) end,
     function() Config.VerticalTakeoffStuds = math.min(40, Config.VerticalTakeoffStuds + 2) end,
     true
 )
 
-createStepper(ConfigPage, 146, "📏 BANDA DE ALTURA CRUCERO (MÍN / MÁX Y)",
+createStepper(ConfigPage, 188, "📏 BANDA DE ALTURA CRUCERO (MÍN / MÁX Y)",
     function() return string.format("Actual: Mín Y=%d / Máx Y=%d (evita Spit y evita Y=200)", Config.MinCruiseY, Config.MaxCruiseY) end,
     function()
         Config.MinCruiseY = math.max(95, Config.MinCruiseY - 5)
@@ -1804,7 +1950,7 @@ createStepper(ConfigPage, 146, "📏 BANDA DE ALTURA CRUCERO (MÍN / MÁX Y)",
     true
 )
 
-createStepper(ConfigPage, 200, "⏱️ ESPERA TRAS DETENERSE RELOJ NOCHE (PODER 5)",
+createStepper(ConfigPage, 242, "⏱️ ESPERA TRAS DETENERSE RELOJ NOCHE (PODER 5)",
     function() return string.format("Actual: %d segundos tras detenerse Survived", Config.TimeStopDelay) end,
     function()
         Config.TimeStopDelay = math.max(5, Config.TimeStopDelay - 5)
@@ -1821,35 +1967,35 @@ createStepper(ConfigPage, 200, "⏱️ ESPERA TRAS DETENERSE RELOJ NOCHE (PODER 
     false
 )
 
-createStepper(ConfigPage, 254, "⏳ ESPERA TRAS JALÓN RUBBERBAND (MODO ESPERAR)",
-    function() return string.format("Actual: %.2f segundos antes de subir en vertical", Config.PostRubberWaitTime) end,
+createStepper(ConfigPage, 296, "⏳ ESPERA TRAS JALÓN RUBBERBAND (MODO ESPERAR)",
+    function() return string.format("Actual: %.2f segundos antes de volver al punto inicial", Config.PostRubberWaitTime) end,
     function() Config.PostRubberWaitTime = math.max(0.1, Config.PostRubberWaitTime - 0.1) end,
     function() Config.PostRubberWaitTime = math.min(4.0, Config.PostRubberWaitTime + 0.1) end,
     false
 )
 
-createStepper(ConfigPage, 308, "⏱️ TIEMPO MÁX. EN EL AIRE (MODO RETORNAR TECHO)",
+createStepper(ConfigPage, 350, "⏱️ TIEMPO MÁX. EN EL AIRE (MODO RETORNAR TECHO)",
     function() return string.format("Actual: %.1f segundos en aire (límite ~6.0s)", Config.MaxAirTimeBeforeReturn) end,
     function() Config.MaxAirTimeBeforeReturn = math.max(1.5, Config.MaxAirTimeBeforeReturn - 0.2) end,
     function() Config.MaxAirTimeBeforeReturn = math.min(6.0, Config.MaxAirTimeBeforeReturn + 0.2) end,
     false
 )
 
-createStepper(ConfigPage, 362, "👣 TIEMPO PISANDO EL TECHO SÓLIDO (MODO RETORNAR)",
+createStepper(ConfigPage, 404, "👣 TIEMPO PISANDO EL TECHO SÓLIDO (MODO RETORNAR)",
     function() return string.format("Actual: %.1f segundos confirmando pisada", Config.TouchRoofHoldTime) end,
     function() Config.TouchRoofHoldTime = math.max(0.2, Config.TouchRoofHoldTime - 0.1) end,
     function() Config.TouchRoofHoldTime = math.min(5.0, Config.TouchRoofHoldTime + 0.1) end,
     false
 )
 
-createStepper(ConfigPage, 416, "🦘 INTERVALO ENTRE IMPULSOS DE SALTO (ARCO)",
+createStepper(ConfigPage, 458, "🦘 INTERVALO ENTRE IMPULSOS DE SALTO (ARCO)",
     function() return string.format("Actual: Cada %.2f segundos (Fuerza Y: %.0f)", Config.JumpPulseInterval, Config.JumpImpulseY) end,
     function() Config.JumpPulseInterval = math.max(0.35, Config.JumpPulseInterval - 0.05) end,
     function() Config.JumpPulseInterval = math.min(1.60, Config.JumpPulseInterval + 0.05) end,
     false
 )
 
-createStepper(ConfigPage, 470, "⚡ RECARGA / TEMPORIZADOR PODER 5 (SEGUNDOS)",
+createStepper(ConfigPage, 512, "⚡ RECARGA / TEMPORIZADOR PODER 5 (SEGUNDOS)",
     function() return string.format("Actual: Cada %d segundos", Config.Power5Interval) end,
     function()
         Config.Power5Interval = math.max(10, Config.Power5Interval - 10)
@@ -1870,35 +2016,35 @@ createStepper(ConfigPage, 470, "⚡ RECARGA / TEMPORIZADOR PODER 5 (SEGUNDOS)",
     false
 )
 
-createStepper(ConfigPage, 524, "⏳ PAUSA ACTIVACIÓN 'ANULACIÓN DEL SISTEMA' (SEG)",
+createStepper(ConfigPage, 566, "⏳ PAUSA ACTIVACIÓN 'ANULACIÓN DEL SISTEMA' (SEG)",
     function() return string.format("Actual: %.2f segundos antes de equipar Arma 2", Config.Power5CastWait) end,
     function() Config.Power5CastWait = math.max(0.05, Config.Power5CastWait - 0.05) end,
     function() Config.Power5CastWait = math.min(1.50, Config.Power5CastWait + 0.05) end,
     false
 )
 
-createStepper(ConfigPage, 578, "➡️ DISTANCIA AVANCE INICIAL (STUDS)",
+createStepper(ConfigPage, 620, "➡️ DISTANCIA AVANCE INICIAL (STUDS)",
     function() return string.format("Actual: %d studs hacia delante", Config.ForwardStuds) end,
     function() Config.ForwardStuds = math.max(5, Config.ForwardStuds - 5) end,
     function() Config.ForwardStuds = math.min(120, Config.ForwardStuds + 5) end,
     true
 )
 
-createStepper(ConfigPage, 632, "🔄 AMPLITUD DE FORMA (CÍRCULO / I INVERTIDA / ETC.)",
+createStepper(ConfigPage, 674, "🔄 AMPLITUD DE FORMA (CÍRCULO / I INVERTIDA / ETC.)",
     function() return string.format("Actual: %d studs de radio / amplitud", Config.PatternRadius) end,
     function() Config.PatternRadius = math.max(8, Config.PatternRadius - 2) end,
     function() Config.PatternRadius = math.min(60, Config.PatternRadius + 2) end,
     true
 )
 
-createStepper(ConfigPage, 686, "✈️ VELOCIDAD HORIZONTAL CRUCERO (STUDS/S)",
+createStepper(ConfigPage, 728, "✈️ VELOCIDAD HORIZONTAL CRUCERO (STUDS/S)",
     function() return string.format("Actual: %.1f studs/s (30.0 = límite sin jalón previo)", Config.FlySpeed) end,
     function() Config.FlySpeed = math.max(15.0, Config.FlySpeed - 1.5) end,
     function() Config.FlySpeed = math.min(60.0, Config.FlySpeed + 1.5) end,
     false
 )
 
-createStepper(ConfigPage, 740, "📏 UMBRAL DETECCIÓN TIRÓN RUBBERBAND (STUDS)",
+createStepper(ConfigPage, 782, "📏 UMBRAL DETECCIÓN TIRÓN RUBBERBAND (STUDS)",
     function() return string.format("Actual: >%d studs de retroceso repentino", Config.RubberbandDetectDist) end,
     function() Config.RubberbandDetectDist = math.max(4, Config.RubberbandDetectDist - 2) end,
     function() Config.RubberbandDetectDist = math.min(40, Config.RubberbandDetectDist + 2) end,
