@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PILOTO AÉREO PARABÓLICO V14.0 (DESPEGUE VERTICAL EN SITIO + ANCLA FIJA)
+-- PILOTO AÉREO PARABÓLICO V14.1 (BOTÓN DISCRETO SUBIR AL TECHO + ANCLA FIJA)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -81,10 +81,12 @@ local State = {
     AnchorOrigin = nil,         -- Punto inicial FIJO en el techo (nunca deriva al borde)
     StartOrigin = nil,
     RoofPart = nil,
+    SavedRoofTopPos = nil,      -- Guarda el centro superior del techo (Tile_120)
+    ClimbRoofTarget = nil,      -- Destino para el botón discreto "Subir"
     Waypoints = {},
     CurrentWpIndex = 1,
     LastRealPos = nil,
-    Phase = "Idle",             -- "ClimbingInPlace", "Advancing", "Pattern", "ReturningToRoof", "SteppingOnRoof", "RubberCooldown"
+    Phase = "Idle",             -- "ClimbingInPlace", "Advancing", "Pattern", "ReturningToRoof", "SteppingOnRoof", "RubberCooldown", "ClimbToRoof_Up", "ClimbToRoof_Move", "ClimbToRoof_Land"
     AirStartTime = 0,
     LastJumpPulse = 0,
     GroundedConfirmedSince = nil,
@@ -121,8 +123,43 @@ local DIRECTION_VECTORS = {
 }
 
 -- ==============================================================================
--- 1. VISUALIZADOR DEL CUADRADO DEL EDIFICIO (APARTMENTBROKEN.COLLISION.TILE_120)
+-- 1. VISUALIZADOR Y LOCALIZADOR DEL TECHO (APARTMENTBROKEN.COLLISION.TILE_120)
 -- ==============================================================================
+
+local function findApartmentRoofCenter()
+    if State.SavedRoofTopPos then
+        return State.SavedRoofTopPos
+    end
+    local tilesFolder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Tiles")
+    if not tilesFolder then return nil end
+
+    local bestPart = nil
+    local highestY = -math.huge
+    for _, desc in ipairs(tilesFolder:GetDescendants()) do
+        if desc:IsA("BasePart") then
+            local isBuildingBox = (desc.Name == "Tile_120")
+                and (desc.Parent and desc.Parent.Name == "Collision")
+                and (desc.Parent.Parent and desc.Parent.Parent.Name == "ApartmentBroken")
+                and (desc.Size.X >= 50 and desc.Size.Z >= 50)
+
+            if isBuildingBox then
+                local topY = desc.Position.Y + (desc.Size.Y * 0.5)
+                if topY > highestY then
+                    highestY = topY
+                    bestPart = desc
+                end
+            end
+        end
+    end
+
+    if bestPart then
+        State.RoofPart = bestPart
+        local topPos = Vector3.new(bestPart.Position.X, bestPart.Position.Y + (bestPart.Size.Y * 0.5) + 3.0, bestPart.Position.Z)
+        State.SavedRoofTopPos = topPos
+        return topPos
+    end
+    return nil
+end
 
 local function setApartmentBoxesVisible(show)
     local tilesFolder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Tiles")
@@ -137,6 +174,10 @@ local function setApartmentBoxesVisible(show)
                 and (desc.Size.X >= 50 and desc.Size.Z >= 50)
 
             if isBuildingBox then
+                local topPos = Vector3.new(desc.Position.X, desc.Position.Y + (desc.Size.Y * 0.5) + 3.0, desc.Position.Z)
+                State.SavedRoofTopPos = topPos
+                State.RoofPart = desc
+
                 if show then
                     desc.Transparency = 0.65
                     desc.Color = Color3.fromRGB(0, 235, 255)
@@ -173,6 +214,7 @@ if Config.ShowApartmentBoxDefault then
     task.spawn(function()
         task.wait(0.3)
         setApartmentBoxesVisible(true)
+        findApartmentRoofCenter()
     end)
 end
 
@@ -297,7 +339,7 @@ task.spawn(function()
 
     while _G.PilotV14_Running do
         task.wait(0.10)
-        if not Config.Active then
+        if not Config.Active or State.Phase:find("ClimbToRoof", 1, true) then
             State.DodgeOffset = Vector3.zero
             State.IsBurstDodging = false
             State.RoofAvoidJumpNeeded = false
@@ -716,7 +758,7 @@ task.spawn(function()
         local curSec, labelStr = getSurvivalTimeSecondsAndLabel()
         State.DetectedHudTime = labelStr
 
-        if not Config.Active or not Config.AutoWeaponCycle then
+        if not Config.Active or not Config.AutoWeaponCycle or State.Phase:find("ClimbToRoof", 1, true) then
             lastSeconds = nil
             didUnequipOnRunStart = false
             continue
@@ -836,13 +878,14 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 6. FÍSICA PARABÓLICA V14.0 (SALTO VERTICAL EN SITIO + ANCLA FIJA + TECHO Y)
+-- 6. FÍSICA PARABÓLICA V14.1 (SALTO VERTICAL + SUBIR AL TECHO + LIBERACIÓN)
 -- ==============================================================================
 
 local function resetPhysicsCompletely()
     State.Phase = "Idle"
     State.AnchorOrigin = nil
     State.StartOrigin = nil
+    State.ClimbRoofTarget = nil
     State.LastRealPos = nil
     State.GroundedConfirmedSince = nil
     State.DodgeOffset = Vector3.zero
@@ -886,10 +929,91 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     local hum = char and char:FindFirstChildOfClass("Humanoid")
     if not root or not hum or hum.Health <= 0 then return end
 
-    -- Fija el punto inicial exacto donde diste START (nunca deriva al borde)
+    if hum.PlatformStand then
+        hum.PlatformStand = false
+    end
+
+    local hState = hum:GetState()
+    if hState == Enum.HumanoidStateType.FallingDown or hState == Enum.HumanoidStateType.Ragdoll then
+        hum:ChangeState(Enum.HumanoidStateType.RunningNoPhysics)
+    end
+
+    local now = tick()
+
+    -- ==========================================================================
+    -- MODO ESPECIAL DEL BOTÓN DISCRETO: SUBIR DESDE EL SUELO AL TECHO Y PARAR
+    -- ==========================================================================
+    if State.Phase == "ClimbToRoof_Up" or State.Phase == "ClimbToRoof_Move" or State.Phase == "ClimbToRoof_Land" then
+        local roofDest = State.ClimbRoofTarget or findApartmentRoofCenter()
+        if not roofDest then
+            Config.Active = false
+            State.StatusText = "❌ No se encontró el techo Tile_120"
+            resetPhysicsCompletely()
+            return
+        end
+
+        local clearAltitudeY = roofDest.Y + 14.0
+
+        if State.Phase == "ClimbToRoof_Up" then
+            State.StatusText = string.format("⬆️ Subiendo al techo (Altura Y: %.0f / %.0f)...", root.Position.Y, clearAltitudeY)
+            local curVelY = root.AssemblyLinearVelocity.Y
+            if (now - State.LastJumpPulse) >= 0.32 or curVelY < 18 then
+                State.LastJumpPulse = now
+                curVelY = Config.JumpImpulseY
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
+            root.AssemblyLinearVelocity = Vector3.new(0, curVelY, 0)
+
+            if root.Position.Y >= clearAltitudeY then
+                State.Phase = "ClimbToRoof_Move"
+            end
+            return
+
+        elseif State.Phase == "ClimbToRoof_Move" then
+            local toRoofXZ = Vector3.new(roofDest.X - root.Position.X, 0, roofDest.Z - root.Position.Z)
+            local distXZ = toRoofXZ.Magnitude
+            State.StatusText = string.format("➡️ Yendo hacia el techo (faltan %.0f studs)...", distXZ)
+
+            local horizVel = (distXZ > 1.0) and (toRoofXZ.Unit * 30.0) or Vector3.zero
+            local curVelY = root.AssemblyLinearVelocity.Y
+            if root.Position.Y < clearAltitudeY and ((now - State.LastJumpPulse) >= 0.35 or curVelY < 10) then
+                State.LastJumpPulse = now
+                curVelY = Config.JumpImpulseY
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
+
+            root.AssemblyLinearVelocity = Vector3.new(horizVel.X, curVelY, horizVel.Z)
+            if horizVel.Magnitude > 1.0 then
+                root.CFrame = CFrame.lookAt(root.Position, root.Position + horizVel.Unit)
+            end
+
+            if distXZ <= 3.5 then
+                State.Phase = "ClimbToRoof_Land"
+            end
+            return
+
+        elseif State.Phase == "ClimbToRoof_Land" then
+            State.StatusText = "⬇️ Aterrizando en el techo..."
+            local toRoofXZ = Vector3.new(roofDest.X - root.Position.X, 0, roofDest.Z - root.Position.Z)
+            local horizVel = (toRoofXZ.Magnitude > 1.5) and (toRoofXZ.Unit * 12.0) or Vector3.zero
+            root.AssemblyLinearVelocity = Vector3.new(horizVel.X, math.min(root.AssemblyLinearVelocity.Y, -14), horizVel.Z)
+
+            if isActuallyStandingOnSolid(root, hum) and root.Position.Y >= (roofDest.Y - 4.0) then
+                Config.Active = false
+                State.StatusText = "✅ Llegaste al techo (Control libre)"
+                resetPhysicsCompletely()
+            end
+            return
+        end
+    end
+
+    -- ==========================================================================
+    -- PILOTO AÉREO PARABÓLICO NORMAL (DESDE EL TECHO)
+    -- ==========================================================================
     if not State.AnchorOrigin then
         State.AnchorOrigin = root.Position
         State.StartOrigin = root.Position
+        State.SavedRoofTopPos = root.Position
         State.LastRealPos = root.Position
         refreshStaticFilter()
         refreshOverlapFilter()
@@ -901,16 +1025,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         buildPatternWaypoints(State.AnchorOrigin)
     end
 
-    if hum.PlatformStand then
-        hum.PlatformStand = false
-    end
-
-    local hState = hum:GetState()
-    if hState == Enum.HumanoidStateType.FallingDown or hState == Enum.HumanoidStateType.Ragdoll then
-        hum:ChangeState(Enum.HumanoidStateType.RunningNoPhysics)
-    end
-
-    local now = tick()
     local anchor = State.AnchorOrigin
     local fwdDir = DIRECTION_VECTORS[Config.Direction] or Vector3.new(1, 0, 0)
     local advanceDest = anchor + (fwdDir * Config.ForwardStuds)
@@ -931,7 +1045,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             if heldFor >= Config.TouchRoofHoldTime then
                 State.LastRealPos = root.Position
                 State.GroundedConfirmedSince = nil
-                State.Phase = "ClimbingInPlace" -- Siempre sube vertical primero antes de avanzar
+                State.Phase = "ClimbingInPlace"
                 State.AirStartTime = now
                 State.LastJumpPulse = 0
                 buildPatternWaypoints(anchor)
@@ -959,7 +1073,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         State.StatusText = string.format("⏳ Rubberband (#%d): Despegando en %.2fs...", State.RubberbandCount, rem)
         if now >= State.RubberWaitUntil then
             State.LastRealPos = root.Position
-            State.Phase = "ClimbingInPlace" -- Salta recto hacia arriba en el punto inicial antes de avanzar
+            State.Phase = "ClimbingInPlace"
             State.AirStartTime = now
             State.LastJumpPulse = 0
             buildPatternWaypoints(anchor)
@@ -1000,7 +1114,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     if State.Phase == "ClimbingInPlace" then
         State.StatusText = string.format("🛫 Subiendo vertical en sitio (Y:%.0f / %.0f)...", root.Position.Y, takeoffTargetY)
 
-        -- Mantiene centrado en el punto inicial (AnchorOrigin) sin avanzar hacia ningún borde
         local toAnchorXZ = Vector3.new(anchor.X - root.Position.X, 0, anchor.Z - root.Position.Z)
         local centerVel = (toAnchorXZ.Magnitude > 0.5) and (toAnchorXZ.Unit * math.min(toAnchorXZ.Magnitude * 4, 14)) or Vector3.zero
 
@@ -1013,7 +1126,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
 
         root.AssemblyLinearVelocity = Vector3.new(centerVel.X, curVelY, centerVel.Z)
 
-        -- Una vez alcanzada la altura segura en vertical, recién empieza a avanzar
         if root.Position.Y >= takeoffTargetY then
             State.Phase = "Advancing"
         end
@@ -1088,7 +1200,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             hum:ChangeState(Enum.HumanoidStateType.Jumping)
         end
     else
-        -- Mantiene altura en banda óptima (115 - 138): sube si baja de minSafeY, y no sigue escalando hasta Y=200
         local belowFloor = (root.Position.Y < minSafeY)
         local belowCeiling = (root.Position.Y < maxSafeY)
         local needJump = belowFloor
@@ -1110,7 +1221,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
 end)
 
 -- ==============================================================================
--- 7. INTERFAZ GRÁFICA NATIVA ROBLOX (3 PESTAÑAS + ESCUDO FORENSE COMPLETO)
+-- 7. INTERFAZ GRÁFICA NATIVA ROBLOX (3 PESTAÑAS + BOTÓN DISCRETO SUBIR AL TECHO)
 -- ==============================================================================
 
 local GuiParent = gethui and gethui() or (CoreGui:FindFirstChild("RobloxGui") or lp:WaitForChild("PlayerGui"))
@@ -1128,7 +1239,7 @@ local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.35, 0)
 FloatBtn.BackgroundColor3 = Color3.fromRGB(20, 125, 175)
-FloatBtn.Text = "✈️\nV14.0"
+FloatBtn.Text = "✈️\nV14.1"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -1138,8 +1249,8 @@ FloatBtn.Parent = ScreenGui
 Instance.new("UICorner", FloatBtn).CornerRadius = UDim.new(1, 0)
 
 local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 540, 0, 465)
-MainFrame.Position = UDim2.new(0.5, -270, 0.5, -232)
+MainFrame.Size = UDim2.new(0, 540, 0, 480)
+MainFrame.Position = UDim2.new(0.5, -270, 0.5, -240)
 MainFrame.BackgroundColor3 = Color3.fromRGB(16, 19, 26)
 MainFrame.Active = true
 MainFrame.Draggable = true
@@ -1150,7 +1261,7 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 34)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 29, 40)
-TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V14.0 | SALTO VERTICAL EN SITIO + ANCLA FIJA"
+TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V14.1 | SALTO VERTICAL EN SITIO + ANCLA FIJA"
 TitleBar.TextColor3 = Color3.fromRGB(0, 235, 255)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
@@ -1360,6 +1471,8 @@ StartBtn.MouseButton1Click:Connect(function()
     if root then
         State.AnchorOrigin = root.Position
         State.StartOrigin = root.Position
+        State.SavedRoofTopPos = root.Position
+        State.ClimbRoofTarget = nil
         State.LastRealPos = root.Position
         refreshStaticFilter()
         refreshOverlapFilter()
@@ -1498,6 +1611,48 @@ Power5ModeBtn.MouseButton1Click:Connect(function()
         Power5ModeBtn.BackgroundColor3 = Color3.fromRGB(0, 125, 185)
         Power5ModeBtn.Text = string.format("⏱️ MODO PODER 5: NOCHE DETENIDA (%ds + RECARGA %ds)", Config.TimeStopDelay, Config.Power5Interval)
     end
+end)
+
+-- Separador visual discreto para apartar el botón secundario
+local DividerLine = Instance.new("Frame")
+DividerLine.Size = UDim2.new(1, -24, 0, 1)
+DividerLine.Position = UDim2.new(0, 12, 0, 360)
+DividerLine.BackgroundColor3 = Color3.fromRGB(40, 46, 60)
+DividerLine.BorderSizePixel = 0
+DividerLine.Parent = MainPage
+
+-- Botón apartado, más pequeño y discreto para subir desde abajo hasta el techo
+local ClimbToRoofBtn = Instance.new("TextButton")
+ClimbToRoofBtn.Size = UDim2.new(0, 155, 0, 26)
+ClimbToRoofBtn.Position = UDim2.new(1, -165, 0, 369)
+ClimbToRoofBtn.BackgroundColor3 = Color3.fromRGB(36, 43, 58)
+ClimbToRoofBtn.Text = "⬆️ Subir al techo"
+ClimbToRoofBtn.TextColor3 = Color3.fromRGB(175, 195, 215)
+ClimbToRoofBtn.TextSize = 9
+ClimbToRoofBtn.Font = Enum.Font.Gotham
+ClimbToRoofBtn.Parent = MainPage
+Instance.new("UICorner", ClimbToRoofBtn).CornerRadius = UDim.new(0, 5)
+
+local ClimbStroke = Instance.new("UIStroke")
+ClimbStroke.Color = Color3.fromRGB(60, 72, 95)
+ClimbStroke.Thickness = 1
+ClimbStroke.Parent = ClimbToRoofBtn
+
+ClimbToRoofBtn.MouseButton1Click:Connect(function()
+    local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    local roofDest = findApartmentRoofCenter()
+    if not roofDest then
+        State.StatusText = "❌ No se detectó el techo (Tile_120)"
+        return
+    end
+
+    refreshStaticFilter()
+    State.ClimbRoofTarget = roofDest
+    State.LastJumpPulse = 0
+    State.Phase = "ClimbToRoof_Up"
+    Config.Active = true
 end)
 
 -- ==============================================================================
