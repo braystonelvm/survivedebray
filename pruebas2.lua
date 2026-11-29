@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PILOTO AÉREO PARABÓLICO V15.0 (RASTREO DIRECTO DE PROYECTILES + ESQUIVA REAL)
+-- PILOTO AÉREO PARABÓLICO V15.1 (RASTREO DIRECTO + TODOS LOS JEFES + ESQUIVA REAL)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -59,15 +59,15 @@ local Config = {
     -- Subida manual al borde más cercano (límite 10s automático)
     ClimbToRoofTimeout = 10.0,
 
-    -- Radar Directo (Ignora CanQuery=false, rastrea por instancia en tiempo real)
+    -- Radar Directo (Ignora CanQuery=false y RainEffect, rastrea por instancia en tiempo real)
     AutoDodgeObjects = true,
     BossExtraHeight = 10,
-    RadarHorizRadius = 95,      -- Rango de vigilancia amplio para detectar misiles apenas suben
+    RadarHorizRadius = 95,
     RadarDownDepth = 110,
-    DodgeTriggerDist = 58,      -- Distancia temprana de reacción contra misiles
-    DodgeBurstSpeed = 78,       -- Impulso rápido para romper el tracking del misil
-    DodgeSideStuds = 34,        -- Desplazamiento lateral amplio
-    DodgeUpStuds = 18,          -- Elevación evasiva extra
+    DodgeTriggerDist = 58,
+    DodgeBurstSpeed = 78,
+    DodgeSideStuds = 34,
+    DodgeUpStuds = 18,
     DodgeHoldSeconds = 1.6,
 
     -- Poder 5 ("Anulación del Sistema") vinculado al Reloj de Noche Larga
@@ -265,7 +265,7 @@ local HAZARD_KEYWORDS = {
     StalkerSlash = "StalkerSlash"
 }
 
-local activeHazards = {} -- [Instance] = { type = string, lastPos = Vector3, lastTime = number, estVel = Vector3 }
+local activeHazards = {}
 
 local function getHazardTypeFromInstance(inst)
     if not inst then return nil end
@@ -293,7 +293,6 @@ local function registerHazardInstance(inst)
     local hType = getHazardTypeFromInstance(inst)
     if not hType then return end
 
-    -- Si es un hijo (ej: Workspace.Missile.Part) y el padre (Workspace.Missile) ya está rastreado, evitar duplicado
     if inst.Parent and activeHazards[inst.Parent] then
         return
     end
@@ -307,7 +306,6 @@ local function registerHazardInstance(inst)
     }
 end
 
--- Registrar proyectiles existentes y futuros en Workspace en tiempo real (0 costo de escaneo espacial)
 for _, obj in ipairs(workspace:GetDescendants()) do
     registerHazardInstance(obj)
 end
@@ -323,23 +321,21 @@ end)
 
 local trackedBossModels = {}
 local function refreshBossFlag()
-    local foundCyborg, foundExp, foundTyrant = false, false, false
+    local foundList = {}
+    local seenNames = {}
     for m, kind in pairs(trackedBossModels) do
         local hum = m and m.Parent and m:FindFirstChildOfClass("Humanoid")
         if hum and hum.Health > 0 and m:GetAttribute("Dead") ~= true then
-            if kind == "Cyborg" then foundCyborg = true end
-            if kind == "Experiment" then foundExp = true end
-            if kind == "Tyrant" then foundTyrant = true end
+            if not seenNames[kind] then
+                seenNames[kind] = true
+                table.insert(foundList, kind)
+            end
         else
             trackedBossModels[m] = nil
         end
     end
-    State.HasBossActive = (foundCyborg or foundExp or foundTyrant)
-    local names = {}
-    if foundCyborg then table.insert(names, "Cyborg") end
-    if foundExp then table.insert(names, "Experiment") end
-    if foundTyrant then table.insert(names, "Tyrant") end
-    State.ActiveBossLabel = (#names > 0) and table.concat(names, "+") or "Ninguno"
+    State.HasBossActive = (#foundList > 0)
+    State.ActiveBossLabel = (#foundList > 0) and table.concat(foundList, "+") or "Ninguno"
 end
 
 task.spawn(function()
@@ -355,6 +351,12 @@ task.spawn(function()
                 refreshBossFlag()
             elseif low:find("tyrant", 1, true) then
                 trackedBossModels[m] = "Tyrant"
+                refreshBossFlag()
+            elseif low:find("exterminator", 1, true) then
+                trackedBossModels[m] = "Exterminator"
+                refreshBossFlag()
+            elseif low:find("brute", 1, true) then
+                trackedBossModels[m] = "Brute"
                 refreshBossFlag()
             end
         end
@@ -413,7 +415,6 @@ local function evaluateDirectRadar(myPos, now)
                 belowAlerts = belowAlerts + 1
             end
 
-            -- Evaluar dentro del radio amplio
             if horizDist <= Config.RadarHorizRadius and math.abs(vertDiff) <= Config.RadarDownDepth then
                 local vel = data.estVel
                 local speed = vel.Magnitude
@@ -421,7 +422,6 @@ local function evaluateDirectRadar(myPos, now)
                 local futureDist = (futurePos - myPos).Magnitude
                 local effectiveDist = math.min(dist3D, futureDist)
 
-                -- Comprobar si viene hacia el jugador
                 local isApproaching = false
                 if speed > 3.0 and dist3D > 0.1 then
                     local dirToMe = offsetToMe.Unit
@@ -431,7 +431,6 @@ local function evaluateDirectRadar(myPos, now)
 
                 local triggerDist = (data.type == "Missile") and Config.DodgeTriggerDist or (Config.DodgeTriggerDist * 0.75)
 
-                -- Disparar si está dentro del rango de esquiva o si es un misil acercándose rápido desde más lejos
                 local shouldTrigger = (effectiveDist <= triggerDist)
                     or (data.type == "Missile" and isApproaching and dist3D <= (triggerDist + 22))
 
@@ -469,7 +468,6 @@ local function evaluateDirectRadar(myPos, now)
                 end
             end
         else
-            -- Si el proyectil aún está subiendo casi vertical, salir en perpendicular a su dirección horizontal + alejamiento
             local perpAway = Vector3.new(-awayUnit.Z, 0, awayUnit.X)
             sideDir = ((perpAway * State.MissileJinkSign) + awayUnit).Unit
         end
@@ -923,7 +921,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 6. FÍSICA PARABÓLICA V15.0 (EVALÚA RADAR DIRECTO EN CADA FRAME HEARTBEAT)
+-- 6. FÍSICA PARABÓLICA V15.1 (EVALÚA RADAR DIRECTO EN CADA FRAME HEARTBEAT)
 -- ==============================================================================
 
 local function resetPhysicsCompletely()
@@ -1364,7 +1362,7 @@ local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.35, 0)
 FloatBtn.BackgroundColor3 = Color3.fromRGB(20, 125, 175)
-FloatBtn.Text = "✈️\nV15.0"
+FloatBtn.Text = "✈️\nV15.1"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -1386,7 +1384,7 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 34)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 29, 40)
-TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V15.0 | RASTREO DIRECTO + ESQUIVA REAL"
+TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V15.1 | RASTREO DIRECTO + ESQUIVA REAL"
 TitleBar.TextColor3 = Color3.fromRGB(0, 235, 255)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
@@ -1827,7 +1825,7 @@ RadarToggleBtn.MouseButton1Click:Connect(function()
     end
 end)
 
-createStepper(RadarPage, 52, "⬆️ ALTURA EXTRA AL DETECTAR CYBORG / EXPERIMENT",
+createStepper(RadarPage, 52, "⬆️ ALTURA EXTRA AL DETECTAR JEFES",
     function() return string.format("Actual: +%d studs extra en el aire", Config.BossExtraHeight) end,
     function() Config.BossExtraHeight = math.max(0, Config.BossExtraHeight - 2) end,
     function() Config.BossExtraHeight = math.min(25, Config.BossExtraHeight + 2) end,
