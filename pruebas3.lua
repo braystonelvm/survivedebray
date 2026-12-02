@@ -1,5 +1,5 @@
 -- ==============================================================================
--- REGISTRADOR FORENSE DE JEFES & PROYECTILES (TYRANT / EXPERIMENT / SPITTER)
+-- REGISTRADOR FORENSE DE MOVIMIENTO + RADIO DE INFECCIÓN DE VIRUS (0% LAG)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -20,16 +20,14 @@ local Recorder = {
     Logs = {},
     BossCount = 0,
     ProjCount = 0,
+    VirusLostCount = 0,
     InspectedModels = {},
-    TrackedProjectiles = {}
+    TrackedProjectiles = {},
+    TrackedZombies = {}
 }
 
 local UIStatusLabel = nil
 local UICounterLabel = nil
-
--- ==============================================================================
--- 1. UTILIDADES DE SERIALIZACIÓN Y EXTRACCIÓN DE PODERES INTERNOS
--- ==============================================================================
 
 local function fmtVec(v)
     return string.format("(%.1f, %.1f, %.1f)", v.X, v.Y, v.Z)
@@ -45,7 +43,10 @@ local function addLog(tag, msg)
         UIStatusLabel.Text = line
     end
     if UICounterLabel then
-        UICounterLabel.Text = string.format("Eventos: %d | Jefes: %d | Proyectiles: %d", #Recorder.Logs, Recorder.BossCount, Recorder.ProjCount)
+        UICounterLabel.Text = string.format(
+            "Eventos: %d | VirusPerdidos: %d | Proy: %d",
+            #Recorder.Logs, Recorder.VirusLostCount, Recorder.ProjCount
+        )
     end
 end
 
@@ -58,188 +59,209 @@ local function getAttributesString(inst)
     return (#out > 0) and ("{" .. table.concat(out, ", ") .. "}") or "{}"
 end
 
-local function isTargetBossName(nameStr)
-    local low = nameStr:lower()
-    return low:find("tyrant", 1, true)
-        or low:find("experiment", 1, true)
-        or low:find("spitter", 1, true)
-        or low:find("splitter", 1, true)
-        or low:find("boss", 1, true)
-        or low:find("cyborg", 1, true)
-end
+-- ==============================================================================
+-- 1. DETECTOR DE ESTADO DE INFECCIÓN EN ZOMBIS (ATRIBUTOS + INSTANCIAS INTERNAS)
+-- ==============================================================================
 
--- Inspecciona un jefe (Tyrant, Experiment, Spitter) para extraer sus poderes asignados
-local function inspectBossModel(model)
-    if not Recorder.Active or not model or not model:IsA("Model") then return end
-    if Recorder.InspectedModels[model] then return end
-    if model == lp.Character or Players:GetPlayerFromCharacter(model) then return end
+local function checkZombieInfected(model)
+    if not model or not model.Parent then return false, "Ninguno" end
 
-    local hum = model:FindFirstChildOfClass("Humanoid")
-    local isNamedBoss = isTargetBossName(model.Name)
-    local isHighHpBoss = (hum and hum.MaxHealth >= 3000)
-
-    if not isNamedBoss and not isHighHpBoss then return end
-
-    Recorder.InspectedModels[model] = true
-    Recorder.BossCount = Recorder.BossCount + 1
-
-    local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
-    local posStr = root and fmtVec(root.Position) or "N/A"
-    local hpStr = hum and string.format("%.0f/%.0f", hum.Health, hum.MaxHealth) or "N/A"
-
-    local abilities = {}
-    local anims = {}
-    local values = {}
-
-    for _, desc in ipairs(model:GetDescendants()) do
-        if desc:IsA("Tool") or desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") or desc:IsA("BindableEvent") then
-            table.insert(abilities, desc.ClassName .. ":" .. desc.Name)
-        elseif desc:IsA("Animation") then
-            table.insert(anims, desc.Name .. "(" .. tostring(desc.AnimationId) .. ")")
-        elseif desc:IsA("ValueBase") then
-            pcall(function()
-                table.insert(values, desc.Name .. "=" .. tostring(desc.Value))
-            end)
+    -- 1. Revisar atributos del modelo (ej. HackerVirus, HackerVirusActive, Infected, etc.)
+    for attrName, attrVal in pairs(model:GetAttributes()) do
+        local low = attrName:lower()
+        if low:find("virus", 1, true) or low:find("infect", 1, true) or low:find("hacker", 1, true) then
+            if attrVal == true or (type(attrVal) == "number" and attrVal > 0) or (type(attrVal) == "string" and attrVal ~= "" and attrVal ~= "false") then
+                return true, attrName .. "=" .. tostring(attrVal)
+            end
         end
     end
 
-    addLog("BOSS_FOUND", string.format(
-        "Nombre='%s' | HP=%s | Pos=%s | Attrs=%s",
-        model.Name, hpStr, posStr, getAttributesString(model)
-    ))
-    addLog("BOSS_POWERS", string.format(
-        "'%s' -> Tools/Remotes=[%s] | Values=[%s] | Anims=[%s]",
-        model.Name,
-        (#abilities > 0 and table.concat(abilities, ", ") or "Ninguno"),
-        (#values > 0 and table.concat(values, ", ") or "Ninguno"),
-        (#anims > 0 and table.concat(anims, ", ") or "Ninguna")
-    ))
+    -- 2. Revisar valores/tags hijos directos (BoolValue, StringValue, Highlight, etc.)
+    for _, child in ipairs(model:GetChildren()) do
+        local low = child.Name:lower()
+        if low:find("virus", 1, true) or low:find("infect", 1, true) or low:find("hacker", 1, true) then
+            if child:IsA("BoolValue") then
+                if child.Value then return true, child.Name .. "=true" end
+            elseif child:IsA("ValueBase") then
+                return true, child.Name .. "=" .. tostring(child.Value)
+            else
+                return true, child.ClassName .. ":" .. child.Name
+            end
+        end
+    end
 
-    -- Vigilar cambios de atributos del jefe mientras ataca (ej. Attacking, Cooldown, State)
-    local attrConn
-    attrConn = model.AttributeChanged:Connect(function(attrName)
-        if not Recorder.Active or not model.Parent then
-            if attrConn then attrConn:Disconnect() end
+    return false, "Ninguno"
+end
+
+local function hookZombieModel(model)
+    if not model or not model:IsA("Model") then return end
+    if Recorder.TrackedZombies[model] then return end
+    if model == lp.Character or Players:GetPlayerFromCharacter(model) then return end
+
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    local infNow, reasonNow = checkZombieInfected(model)
+    Recorder.TrackedZombies[model] = {
+        infected = infNow,
+        reason = reasonNow
+    }
+
+    local function evaluateTransition(triggerSource)
+        if not Recorder.Active or not model.Parent then return end
+        local data = Recorder.TrackedZombies[model]
+        if not data then return end
+
+        local h = model:FindFirstChildOfClass("Humanoid")
+        if not h or h.Health <= 0 or model:GetAttribute("Dead") == true then
+            data.infected = false
             return
         end
-        addLog("BOSS_ATTR", string.format("'%s' -> %s = %s", model.Name, attrName, tostring(model:GetAttribute(attrName))))
+
+        local nowInf, newReason = checkZombieInfected(model)
+        if nowInf ~= data.infected then
+            local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+            local zRoot = model:FindFirstChild("HumanoidRootPart")
+            local myPos = myRoot and myRoot.Position
+            local zPos = zRoot and zRoot.Position
+
+            local dist3D, distXZ, diffY = -1, -1, -1
+            if myPos and zPos then
+                dist3D = (myPos - zPos).Magnitude
+                distXZ = Vector3.new(myPos.X - zPos.X, 0, myPos.Z - zPos.Z).Magnitude
+                diffY = myPos.Y - zPos.Y
+            end
+
+            if nowInf then
+                addLog("VIRUS_ON", string.format(
+                    "Zombi='%s' INFECTADO (%s) | Dist3D=%.1f (XZ=%.1f, dY=%.1f) | TuPos=%s",
+                    model.Name, newReason, dist3D, distXZ, diffY, myPos and fmtVec(myPos) or "N/A"
+                ))
+            else
+                Recorder.VirusLostCount = Recorder.VirusLostCount + 1
+                addLog("VIRUS_LOST", string.format(
+                    "Zombi='%s' PERDIÓ INFECCIÓN (antes: %s | trigger: %s) | Dist3D=%.1f (XZ=%.1f, dY=%.1f) | TuPos=%s | ZPos=%s",
+                    model.Name, data.reason, triggerSource, dist3D, distXZ, diffY,
+                    myPos and fmtVec(myPos) or "N/A",
+                    zPos and fmtVec(zPos) or "N/A"
+                ))
+            end
+
+            data.infected = nowInf
+            data.reason = newReason
+        end
+    end
+
+    model.AttributeChanged:Connect(function(attrName)
+        evaluateTransition("Attr:" .. attrName)
+    end)
+
+    model.ChildAdded:Connect(function(ch)
+        task.defer(function()
+            evaluateTransition("ChildAdd:" .. ch.Name)
+        end)
+    end)
+
+    model.ChildRemoved:Connect(function(ch)
+        evaluateTransition("ChildRem:" .. ch.Name)
     end)
 end
 
 -- ==============================================================================
--- 2. RASTREADOR DE OBJETOS VOLADORES, MISILES Y ÁCIDO (0% LAG)
+-- 2. RASTREO DE TU MOVIMIENTO + CONTEO DE INFECTADOS EN TIEMPO REAL (CADA 0.35S)
 -- ==============================================================================
 
-local function getMoversAndForces(part)
-    local list = {}
-    for _, desc in ipairs(part:GetDescendants()) do
-        if desc:IsA("BodyMover") or desc:IsA("Constraint") or desc:IsA("LinearVelocity") or desc:IsA("AlignPosition") or desc:IsA("ParticleEmitter") or desc:IsA("Trail") then
-            table.insert(list, desc.ClassName .. ":" .. desc.Name)
+task.spawn(function()
+    local lastPos = nil
+    local lastTime = tick()
+
+    while true do
+        task.wait(0.35)
+        if not Recorder.Active then
+            lastPos = nil
+            continue
         end
+
+        local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+        if not myRoot then continue end
+
+        local now = tick()
+        local myPos = myRoot.Position
+        local estSpeed = 0
+        if lastPos and (now - lastTime) > 0.05 then
+            estSpeed = (myPos - lastPos).Magnitude / (now - lastTime)
+        end
+        lastPos = myPos
+        lastTime = now
+
+        local infectedCount = 0
+        local maxInfDist = 0
+        local minInfDist = math.huge
+
+        for model, data in pairs(Recorder.TrackedZombies) do
+            if not model or not model.Parent then
+                Recorder.TrackedZombies[model] = nil
+            else
+                local h = model:FindFirstChildOfClass("Humanoid")
+                local zRoot = model:FindFirstChild("HumanoidRootPart")
+                if h and h.Health > 0 and model:GetAttribute("Dead") ~= true and zRoot then
+                    local isInf, reason = checkZombieInfected(model)
+                    data.infected = isInf
+                    data.reason = reason
+                    if isInf then
+                        infectedCount = infectedCount + 1
+                        local d = (myPos - zRoot.Position).Magnitude
+                        if d > maxInfDist then maxInfDist = d end
+                        if d < minInfDist then minInfDist = d end
+                    end
+                end
+            end
+        end
+
+        if minInfDist == math.huge then minInfDist = 0 end
+
+        addLog("MOVE_SAMPLE", string.format(
+            "TuPos=%s | Vel=%.1f st/s | InfectadosVivos=%d | DistInf(Min=%.1f, Max=%.1f)",
+            fmtVec(myPos), estSpeed, infectedCount, minInfDist, maxInfDist
+        ))
     end
-    return (#list > 0) and table.concat(list, ",") or "Ninguno"
-end
+end)
+
+-- ==============================================================================
+-- 3. RASTREADOR DE MISILES / PROYECTILES
+-- ==============================================================================
 
 local function registerFlyingObject(obj)
     if not Recorder.Active or not obj or not obj.Parent then return end
-
-    -- Ignorar mapa estático, carpeta de personajes/zombis y jugadores para 0% lag
     local mapFolder = workspace:FindFirstChild("Map")
     if mapFolder and obj:IsDescendantOf(mapFolder) then return end
     local charsFolder = workspace:FindFirstChild("Characters")
     if charsFolder and obj:IsDescendantOf(charsFolder) then return end
     if lp.Character and obj:IsDescendantOf(lp.Character) then return end
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr.Character and obj:IsDescendantOf(plr.Character) then return end
-    end
 
     local part = obj:IsA("BasePart") and obj or (obj:IsA("Model") and (obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")))
-    if not part then return end
-    if Recorder.TrackedProjectiles[part] then return end
+    if not part or Recorder.TrackedProjectiles[part] then return end
 
-    -- Esperar 1 frame para que el servidor asigne velocidad y posición inicial
     task.defer(function()
-        if not Recorder.Active or not part or not part.Parent then return end
-        if Recorder.TrackedProjectiles[part] then return end
-
-        local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
-        local distToMe = myRoot and (part.Position - myRoot.Position).Magnitude or -1
-
-        -- Registrar si está en movimiento, no anclado, o tiene nombre/efecto de proyectil/ácido
+        if not Recorder.Active or not part or not part.Parent or Recorder.TrackedProjectiles[part] then return end
         local lowName = obj.Name:lower()
-        local parentName = obj.Parent and obj.Parent.Name:lower() or ""
-        local isNamedHazard = lowName:find("missile") or lowName:find("rocket") or lowName:find("acid")
-            or lowName:find("spit") or lowName:find("goo") or lowName:find("proj")
-            or lowName:find("tyrant") or lowName:find("experiment") or lowName:find("bomb")
-            or parentName:find("projectile") or parentName:find("effect") or parentName:find("debris")
-
-        if (not part.Anchored) or part.AssemblyLinearVelocity.Magnitude > 1.0 or isNamedHazard then
+        local isHazard = lowName:find("missile") or lowName:find("spit") or lowName:find("acid") or lowName:find("boulder")
+        if isHazard then
             Recorder.ProjCount = Recorder.ProjCount + 1
             local id = Recorder.ProjCount
-            Recorder.TrackedProjectiles[part] = {
-                Id = id,
-                Name = obj.Name,
-                FullName = obj:GetFullName(),
-                SpawnTime = tick(),
-                SpawnPos = part.Position,
-                LastPos = part.Position,
-                Part = part
-            }
-
+            Recorder.TrackedProjectiles[part] = true
+            local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+            local dMe = myRoot and (part.Position - myRoot.Position).Magnitude or -1
             addLog("PROJ_SPAWN", string.format(
-                "#%d Nombre='%s' | Ruta=%s | Size=%s | Pos=%s | Vel=%s (%.1f studs/s) | DistATi=%.1f | Anchored=%s | Color=%s | Fuerzas/FX=[%s] | Attrs=%s",
-                id,
-                obj.Name,
-                obj:GetFullName(),
-                fmtVec(part.Size),
-                fmtVec(part.Position),
-                fmtVec(part.AssemblyLinearVelocity),
-                part.AssemblyLinearVelocity.Magnitude,
-                distToMe,
-                tostring(part.Anchored),
-                tostring(part.BrickColor),
-                getMoversAndForces(obj),
-                getAttributesString(obj)
+                "#%d '%s' | Pos=%s | DistATi=%.1f | TuPos=%s",
+                id, obj.Name, fmtVec(part.Position), dMe, myRoot and fmtVec(myRoot.Position) or "N/A"
             ))
         end
     end)
 end
 
--- Bucle de seguimiento de trayectoria de los proyectiles activos (cada 0.25s)
-task.spawn(function()
-    while true do
-        task.wait(0.25)
-        if not Recorder.Active then continue end
-
-        local myRoot = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
-        local myPos = myRoot and myRoot.Position
-
-        for part, info in pairs(Recorder.TrackedProjectiles) do
-            if not part or not part.Parent then
-                local life = tick() - info.SpawnTime
-                local dEnd = myPos and (info.LastPos - myPos).Magnitude or -1
-                addLog("PROJ_END", string.format(
-                    "#%d '%s' desapareció tras %.2fs | ÚltimaPos=%s | DistATi=%.1f",
-                    info.Id, info.Name, life, fmtVec(info.LastPos), dEnd
-                ))
-                Recorder.TrackedProjectiles[part] = nil
-            else
-                info.LastPos = part.Position
-                local vel = part.AssemblyLinearVelocity
-                local distMe = myPos and (part.Position - myPos).Magnitude or -1
-                if vel.Magnitude > 0.5 or distMe <= 45 then
-                    addLog("PROJ_FLY", string.format(
-                        "#%d '%s' | Pos=%s | Vel=%s (%.1f studs/s) | DistATi=%.1f",
-                        info.Id, info.Name, fmtVec(part.Position), fmtVec(vel), vel.Magnitude, distMe
-                    ))
-                end
-            end
-        end
-    end
-end)
-
 -- ==============================================================================
--- 3. CONEXIÓN DE EVENTOS Y CONTROL PLAY / STOP / COPIAR
+-- 4. CONTROL PLAY / STOP / COPIAR E INTERFAZ FLOTANTE
 -- ==============================================================================
 
 local Conns = {}
@@ -256,65 +278,39 @@ local function startRecording()
     Recorder.Logs = {}
     Recorder.BossCount = 0
     Recorder.ProjCount = 0
+    Recorder.VirusLostCount = 0
     Recorder.InspectedModels = {}
     Recorder.TrackedProjectiles = {}
+    Recorder.TrackedZombies = {}
     Recorder.StartTime = tick()
     Recorder.Active = true
 
     local char = lp.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-
     addLog("START", string.format(
-        "Grabación iniciada | TuPos=%s | TuHP=%s",
+        "Grabación de movimiento + virus iniciada | TuPos=%s | TuAttrs=%s",
         root and fmtVec(root.Position) or "N/A",
-        hum and string.format("%.0f/%.0f", hum.Health, hum.MaxHealth) or "N/A"
+        char and getAttributesString(char) or "{}"
     ))
 
-    -- 1. Escanear jefes ya presentes en Characters o workspace
     local charsFolder = workspace:FindFirstChild("Characters") or workspace
     for _, ch in ipairs(charsFolder:GetChildren()) do
-        inspectBossModel(ch)
+        hookZombieModel(ch)
     end
 
-    -- 2. Detectar nuevos jefes que aparezcan
     table.insert(Conns, charsFolder.ChildAdded:Connect(function(ch)
         task.wait(0.1)
-        inspectBossModel(ch)
+        hookZombieModel(ch)
     end))
 
-    -- 3. Detectar proyectiles, misiles y ácido al crearse en workspace
     table.insert(Conns, workspace.DescendantAdded:Connect(registerFlyingObject))
-
-    -- 4. Registrar cuando recibas daño o cambie BeingAttackedBy
-    if hum then
-        local lastHp = hum.Health
-        table.insert(Conns, hum.HealthChanged:Connect(function(newHp)
-            if newHp < lastHp then
-                local r = char:FindFirstChild("HumanoidRootPart")
-                addLog("DAMAGE_TAKEN", string.format(
-                    "Recibiste %.1f de daño (HP: %.0f -> %.0f) | TuPos=%s",
-                    lastHp - newHp, lastHp, newHp, r and fmtVec(r.Position) or "N/A"
-                ))
-            end
-            lastHp = newHp
-        end))
-    end
-
-    if char then
-        table.insert(Conns, char.AttributeChanged:Connect(function(attr)
-            if attr == "BeingAttackedBy" then
-                addLog("AGGRO_ATTR", string.format("BeingAttackedBy = %s", tostring(char:GetAttribute(attr))))
-            end
-        end))
-    end
 end
 
 local function stopRecording()
     if Recorder.Active then
         addLog("STOP", string.format(
-            "Fin de captura | Duración=%.2fs | Jefes=%d | Proyectiles=%d",
-            tick() - Recorder.StartTime, Recorder.BossCount, Recorder.ProjCount
+            "Fin de captura | Duración=%.2fs | VecesVirusPerdido=%d | Proyectiles=%d",
+            tick() - Recorder.StartTime, Recorder.VirusLostCount, Recorder.ProjCount
         ))
         Recorder.Active = false
     end
@@ -324,16 +320,12 @@ end
 local function buildReportText()
     local out = {
         "==================================================================",
-        "REPORTE FORENSE DE JEFES & PROYECTILES (TYRANT / EXPERIMENT / SPITTER)",
-        string.format("Eventos: %d | Jefes Analizados: %d | Objetos Voladores: %d", #Recorder.Logs, Recorder.BossCount, Recorder.ProjCount),
+        "REPORTE FORENSE DE MOVIMIENTO & RADIO DE INFECCIÓN DE VIRUS",
+        string.format("Eventos: %d | VirusPerdidos: %d | Proyectiles: %d", #Recorder.Logs, Recorder.VirusLostCount, Recorder.ProjCount),
         "=================================================================="
     }
-    if #Recorder.Logs == 0 then
-        table.insert(out, "(No hay eventos registrados todavía)")
-    else
-        for _, line in ipairs(Recorder.Logs) do
-            table.insert(out, line)
-        end
+    for _, line in ipairs(Recorder.Logs) do
+        table.insert(out, line)
     end
     return table.concat(out, "\n")
 end
@@ -352,10 +344,6 @@ local function copyTextSafe(txt)
     return false
 end
 
--- ==============================================================================
--- 4. INTERFAZ GRÁFICA FLOTANTE NATIVA (PLAY / STOP / COPIAR DATOS)
--- ==============================================================================
-
 local GuiParent = gethui and gethui() or (CoreGui:FindFirstChild("RobloxGui") or lp:WaitForChild("PlayerGui"))
 local existing = GuiParent:FindFirstChild("BossProjectileScannerGui")
 if existing then existing:Destroy() end
@@ -368,8 +356,8 @@ ScreenGui.Parent = GuiParent
 local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.22, 0)
-FloatBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 65)
-FloatBtn.Text = "🎯\nSCAN"
+FloatBtn.BackgroundColor3 = Color3.fromRGB(145, 55, 185)
+FloatBtn.Text = "🦠\nSCAN"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -391,8 +379,8 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 32)
 TitleBar.BackgroundColor3 = Color3.fromRGB(26, 31, 44)
-TitleBar.Text = "  🎯 ANALIZADOR JEFES & MISILES (TYRANT / EXPERIMENT / SPITTER)"
-TitleBar.TextColor3 = Color3.fromRGB(255, 110, 110)
+TitleBar.Text = "  🦠 ANALIZADOR DE MOVIMIENTO + RADIO DE VIRUS EN ZOMBIS"
+TitleBar.TextColor3 = Color3.fromRGB(190, 120, 255)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
 TitleBar.TextXAlignment = Enum.TextXAlignment.Left
@@ -403,7 +391,7 @@ UICounterLabel = Instance.new("TextLabel")
 UICounterLabel.Size = UDim2.new(1, -20, 0, 22)
 UICounterLabel.Position = UDim2.new(0, 10, 0, 38)
 UICounterLabel.BackgroundTransparency = 1
-UICounterLabel.Text = "Eventos: 0 | Jefes: 0 | Proyectiles: 0"
+UICounterLabel.Text = "Eventos: 0 | VirusPerdidos: 0 | Proy: 0"
 UICounterLabel.TextColor3 = Color3.fromRGB(210, 220, 235)
 UICounterLabel.TextSize = 10
 UICounterLabel.Font = Enum.Font.Code
@@ -454,7 +442,7 @@ UIStatusLabel = Instance.new("TextLabel")
 UIStatusLabel.Size = UDim2.new(1, -12, 1, -8)
 UIStatusLabel.Position = UDim2.new(0, 6, 0, 4)
 UIStatusLabel.BackgroundTransparency = 1
-UIStatusLabel.Text = "Pulsa PLAY mientras te atacan el Tyrant, Experiment o Spitter..."
+UIStatusLabel.Text = "Pulsa PLAY, activa tu salto/esquiva y observa en qué coordenada o distancia se pierde el virus..."
 UIStatusLabel.TextColor3 = Color3.fromRGB(0, 255, 175)
 UIStatusLabel.TextSize = 9
 UIStatusLabel.Font = Enum.Font.Code
@@ -482,7 +470,7 @@ CopyBtn.MouseButton1Click:Connect(function()
     local ok = copyTextSafe(report)
     if ok then
         CopyBtn.Text = "✅ ¡COPIADO!"
-        UIStatusLabel.Text = string.format("✅ %d líneas copiadas al portapapeles. Pégalas aquí.", #Recorder.Logs)
+        UIStatusLabel.Text = string.format("✅ %d líneas copiadas. Pégalas aquí para ver la distancia exacta.", #Recorder.Logs)
     else
         print(report)
         CopyBtn.Text = "⚠️ VER F9"
