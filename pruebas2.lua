@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PILOTO AÉREO PARABÓLICO V16.3 (PISO BLINDADO + CONTROL OLEADA + WHITELIST)
+-- PILOTO AÉREO PARABÓLICO V16.4 (DESPEGUE ÚNICO RÁPIDO + SIN DOBLE SALTO + WHITELIST)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -115,13 +115,13 @@ local Config = {
     ForwardStuds = 34,
     PatternRadius = 35,
     VerticalDipStuds = 2.0,
-    InitialExitSpeed = 44.0,
-    FlySpeed = 30.0,
+    InitialExitSpeed = 58.0,        -- Salida rápida antes de entrar al círculo
+    FlySpeed = 30.0,                -- Velocidad normal en órbita
     ReturnSpeed = 30.0,
 
     -- Física Parabólica
-    JumpImpulseY = 53.0,
-    JumpPulseInterval = 0.40,
+    JumpImpulseY = 58.0,            -- Impulso único limpio sin doble rebote
+    JumpPulseInterval = 0.42,
 
     -- Escudo Anti-Pisada de otros techos
     AvoidOtherRoofs = true,
@@ -133,7 +133,7 @@ local Config = {
     MaxAirTimeBeforeReturn = 4.8,
     TouchRoofHoldTime = 1.2,
     RubberbandDetectDist = 12,
-    PostRubberWaitTime = 0.35,
+    PostRubberWaitTime = 0.25,      -- Espera breve tras tirón para salir más rápido
 
     -- Subida manual y rescate automático si cae >40 studs
     ClimbToRoofTimeout = 10.0,
@@ -151,13 +151,13 @@ local Config = {
     BossExtraHeight = 10,
     RadarHorizRadius = 68,
     RadarDownDepth = 85,
-    DodgeTriggerDist = 42,          -- 42 studs para misiles (~31 studs para Spit)
+    DodgeTriggerDist = 42,
     DodgeBurstSpeed = 78,
     DodgeSideStuds = 34,
     DodgeUpStuds = 18,
     DodgeHoldSeconds = 1.6,
-    MaxDodgeRadiusFromAnchor = 125, -- Evita cruzar los ~240 studs donde el servidor recicla los zombis
-    MaxDodgeHeightY = 170,          -- Techo máximo de altura en esquiva diagonal
+    MaxDodgeRadiusFromAnchor = 125,
+    MaxDodgeHeightY = 170,
 
     -- Poder 5 ("Anulación del Sistema") + Verificación de 3 Jefes cada 3s
     AutoWeaponCycle = true,
@@ -638,7 +638,6 @@ local function refreshBossFlag()
     State.ActiveBossLabel = (#foundList > 0) and table.concat(foundList, "+") or "Ninguno"
 end
 
--- Chequeo específico cada 3 segundos para los 3 jefes principales (Cyborg, Tyrant, Experiment)
 local function checkThreeMainBossesInRange()
     local char = lp.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1377,7 +1376,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 6. FÍSICA PARABÓLICA V16.3 (PISO BLINDADO NEVER-BELOW-ANCHOR-Y)
+-- 6. FÍSICA PARABÓLICA V16.4 (DESPEGUE ÚNICO RÁPIDO SIN DOBLE SALTO)
 -- ==============================================================================
 
 local function resetPhysicsCompletely()
@@ -1525,7 +1524,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         elseif State.Phase == "ClimbToRoof_Up" then
             State.StatusText = string.format("%s: Subiendo por fuera (Y: %.0f/%.0f) [%.1fs]", prefix, root.Position.Y, clearAltitudeY, remainingClimb)
             local curVelY = math.clamp(root.AssemblyLinearVelocity.Y, -30, Config.JumpImpulseY + 5)
-            if (now - State.LastJumpPulse) >= 0.30 or curVelY < 18 then
+            if (now - State.LastJumpPulse) >= 0.42 or curVelY < 10 then
                 State.LastJumpPulse = now
                 curVelY = Config.JumpImpulseY
                 hum:ChangeState(Enum.HumanoidStateType.Jumping)
@@ -1542,9 +1541,9 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             local distXZ = toEdgeXZ.Magnitude
             State.StatusText = string.format("%s: Entrando al techo (%.0fm) [%.1fs]", prefix, distXZ, remainingClimb)
 
-            local horizVel = (distXZ > 1.0) and (toEdgeXZ.Unit * 32.0) or Vector3.zero
+            local horizVel = (distXZ > 1.0) and (toEdgeXZ.Unit * 34.0) or Vector3.zero
             local curVelY = math.clamp(root.AssemblyLinearVelocity.Y, -30, Config.JumpImpulseY + 5)
-            if root.Position.Y < clearAltitudeY and ((now - State.LastJumpPulse) >= 0.32 or curVelY < 10) then
+            if root.Position.Y < clearAltitudeY and ((now - State.LastJumpPulse) >= 0.42 or curVelY < 10) then
                 State.LastJumpPulse = now
                 curVelY = Config.JumpImpulseY
                 hum:ChangeState(Enum.HumanoidStateType.Jumping)
@@ -1681,9 +1680,8 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     if State.Phase == "RubberCooldown" then
         clearDodgeLatch()
         local rem = math.max(0, State.RubberWaitUntil - now)
-        State.StatusText = string.format("⏳ Rubberband (#%d): Volviendo al punto en %.2fs...", State.RubberbandCount, rem)
-        -- Nunca dejar que baje por debajo de la altura del punto de partida durante el cooldown
-        local safeVelY = (root.Position.Y < (anchor.Y + 1.0)) and Config.JumpImpulseY or math.clamp(root.AssemblyLinearVelocity.Y, -20, 15)
+        State.StatusText = string.format("⏳ Rubberband (#%d): Despegando en %.2fs...", State.RubberbandCount, rem)
+        local safeVelY = (root.Position.Y < (anchor.Y + 0.5)) and Config.JumpImpulseY or math.clamp(root.AssemblyLinearVelocity.Y, -20, 15)
         root.AssemblyLinearVelocity = Vector3.new(0, safeVelY, 0)
         if now >= State.RubberWaitUntil then
             State.LastRealPos = root.Position
@@ -1727,19 +1725,17 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         local toAnchorXZ = Vector3.new(safeAnchor.X - root.Position.X, 0, safeAnchor.Z - root.Position.Z)
         local distToAnchor = toAnchorXZ.Magnitude
         local dangerTag = State.TyrantNearAnchor and "⚠️TYRANT!" or string.format("Zombis:%d", State.AnchorZombiesNear)
-        State.StatusText = string.format("🚶 Volviendo a punto seguro (%.1fm) | %s", distToAnchor, dangerTag)
+        State.StatusText = string.format("🚶 Ajustando posición (%.1fm) | %s", distToAnchor, dangerTag)
 
-        -- Si está por debajo de la altura del punto de partida, impulsar hacia arriba para nunca caer por debajo
-        local retVelY = (root.Position.Y < (anchor.Y + 0.5)) and Config.JumpImpulseY or math.clamp(root.AssemblyLinearVelocity.Y, -25, 25)
-
-        if distToAnchor <= 2.4 or (now - State.AirStartTime) >= 1.8 then
-            root.AssemblyLinearVelocity = Vector3.new(0, retVelY, 0)
+        -- Si ya estás cerca del punto seguro (<= 10 studs) y sin peligros pegados, despega de inmediato sin hacer doble pausa
+        if (distToAnchor <= 10.0 and zombieSteer.Magnitude < 1.0) or distToAnchor <= 2.4 or (now - State.AirStartTime) >= 1.2 then
             State.Phase = "ClimbingInPlace"
             State.LastJumpPulse = 0
             return
         end
 
-        local walkSpeed = State.TyrantNearAnchor and 28.0 or 24.0
+        local retVelY = (root.Position.Y < (anchor.Y + 0.5)) and Config.JumpImpulseY or math.clamp(root.AssemblyLinearVelocity.Y, -25, 25)
+        local walkSpeed = State.TyrantNearAnchor and 32.0 or 28.0
         local walkDir = (toAnchorXZ.Unit * walkSpeed) + zombieSteer
         local walkVel = (walkDir.Magnitude > 0.1) and (walkDir.Unit * walkSpeed) or Vector3.zero
         root.AssemblyLinearVelocity = Vector3.new(walkVel.X, retVelY, walkVel.Z)
@@ -1803,7 +1799,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             end
 
         elseif dMode == "DiagUp" then
-            -- Diagonal continua 180° respetando piso mínimo, radio máximo y techo Y
             local fromAnchorXZ = Vector3.new(root.Position.X - anchor.X, 0, root.Position.Z - anchor.Z)
             local distFromAnchor = fromAnchorXZ.Magnitude
             local clampedDir = clampHorizToForward180(State.DodgeOffset, fwdDir)
@@ -1818,7 +1813,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             State.LastJumpPulse = now
             hum:ChangeState(Enum.HumanoidStateType.Jumping)
 
-            -- Blindaje absoluto: jamás baja de absoluteFloorY (MinCruiseY / anchor.Y + 6)
             local climbVelY
             if root.Position.Y < absoluteFloorY then
                 climbVelY = math.max(Config.JumpImpulseY + 14, 66)
@@ -1851,25 +1845,29 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     local takeoffTargetY = math.max(anchor.Y + Config.VerticalTakeoffStuds, Config.MinCruiseY) + bossBoost
 
     if State.Phase == "ClimbingInPlace" then
+        -- Despegue único limpio combinado con avance inmediato (sin quedarse dando 2 saltitos en el sitio)
+        local dodgeHoriz = Vector3.new(State.DodgeOffset.X, 0, State.DodgeOffset.Z)
+        local exitDir = (dodgeHoriz.Magnitude > 0.5) and dodgeHoriz.Unit or fwdDir
+        local finalHoriz = exitDir * moveSpeed
+
         if State.IsBurstDodging or State.DodgeLatched then
             State.StatusText = string.format("🚨 ¡ESQUIVA CONTINUA %s HASTA RUBBER!", State.LastThreatName)
         else
-            State.StatusText = string.format("🛫 Despegue rápido (Y:%.0f / %.0f) | Vel:%.0f", root.Position.Y, takeoffTargetY, moveSpeed)
+            State.StatusText = string.format("🚀 Salida rápida (Y:%.0f / %.0f | Vel:%.0f)", root.Position.Y, takeoffTargetY, moveSpeed)
         end
 
-        local toAnchorXZ = Vector3.new(anchor.X - root.Position.X, 0, anchor.Z - root.Position.Z)
-        local baseHoriz = (toAnchorXZ.Magnitude > 0.5) and (toAnchorXZ.Unit * math.min(toAnchorXZ.Magnitude * 4, 14)) or Vector3.zero
-        local dodgeHoriz = Vector3.new(State.DodgeOffset.X, 0, State.DodgeOffset.Z)
-        local finalHoriz = (dodgeHoriz.Magnitude > 0.5) and (dodgeHoriz.Unit * moveSpeed) or baseHoriz
-
-        local curVelY = math.clamp(root.AssemblyLinearVelocity.Y, -30, Config.JumpImpulseY + 10)
-        if (now - State.LastJumpPulse) >= 0.28 or curVelY < 18 or State.IsBurstDodging or State.DodgeLatched then
+        local curVelY = math.clamp(root.AssemblyLinearVelocity.Y, -30, Config.JumpImpulseY + 12)
+        -- Solo vuelve a impulsar cuando haya pasado el intervalo completo (0.42s) o la velocidad vertical haya caído bajo 8
+        if State.LastJumpPulse == 0 or ((now - State.LastJumpPulse) >= 0.42 and curVelY < 10) or State.IsBurstDodging or State.DodgeLatched then
             State.LastJumpPulse = now
-            curVelY = (State.IsBurstDodging or State.DodgeLatched) and (Config.JumpImpulseY + 8) or (Config.JumpImpulseY + 4)
+            curVelY = (State.IsBurstDodging or State.DodgeLatched) and (Config.JumpImpulseY + 10) or (Config.JumpImpulseY + 6)
             hum:ChangeState(Enum.HumanoidStateType.Jumping)
         end
 
         root.AssemblyLinearVelocity = Vector3.new(finalHoriz.X, curVelY, finalHoriz.Z)
+        if finalHoriz.Magnitude > 1.0 then
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + finalHoriz.Unit)
+        end
 
         if root.Position.Y >= takeoffTargetY then
             if Config.Pattern == "Círculo Continuo" then
@@ -1912,7 +1910,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         targetWp = advanceDest + State.WallSideDodge + State.DodgeOffset
 
         local horizDist = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(advanceDest.X, 0, advanceDest.Z)).Magnitude
-        if horizDist <= 3.5 then
+        if horizDist <= 4.0 then
             State.Phase = "Pattern"
             State.CurrentWpIndex = 1
         end
@@ -1961,8 +1959,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         horizVel = toTargetHoriz.Unit * moveSpeed
     end
 
-    local curVelY = math.clamp(root.AssemblyLinearVelocity.Y, -35, Config.JumpImpulseY + 10)
-    -- Garantiza que nunca baje ni por debajo de MinCruiseY ni por debajo de anchor.Y + 6
+    local curVelY = math.clamp(root.AssemblyLinearVelocity.Y, -35, Config.JumpImpulseY + 12)
     local minSafeY = math.max(targetWp.Y + bossBoost, Config.MinCruiseY + bossBoost, anchor.Y + 6.0)
     local maxSafeY = Config.MaxCruiseY + bossBoost
 
@@ -2013,7 +2010,7 @@ local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.35, 0)
 FloatBtn.BackgroundColor3 = Color3.fromRGB(20, 125, 175)
-FloatBtn.Text = "✈️\nV16.3"
+FloatBtn.Text = "✈️\nV16.4"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -2035,7 +2032,7 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 34)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 29, 40)
-TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V16.3 | PISO BLINDADO + CONTROL OLEADA"
+TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V16.4 | SALIDA RÁPIDA SIN DOBLE SALTO"
 TitleBar.TextColor3 = Color3.fromRGB(0, 235, 255)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
@@ -2781,9 +2778,9 @@ createStepper(ConfigPage, 770, "🔄 AMPLITUD DE FORMA (CÍRCULO / I INVERTIDA /
 )
 
 createStepper(ConfigPage, 824, "🚀 VELOCIDAD SALIDA INICIAL (STUDS/S)",
-    function() return string.format("Actual: %.1f studs/s al salir del inicio", Config.InitialExitSpeed) end,
-    function() Config.InitialExitSpeed = math.max(25.0, Config.InitialExitSpeed - 2.0) end,
-    function() Config.InitialExitSpeed = math.min(75.0, Config.InitialExitSpeed + 2.0) end,
+    function() return string.format("Actual: %.1f studs/s antes de dar círculos", Config.InitialExitSpeed) end,
+    function() Config.InitialExitSpeed = math.max(30.0, Config.InitialExitSpeed - 2.0) end,
+    function() Config.InitialExitSpeed = math.min(95.0, Config.InitialExitSpeed + 2.0) end,
     false
 )
 
