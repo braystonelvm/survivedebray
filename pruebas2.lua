@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PILOTO AÉREO PARABÓLICO V16.2 (WHITELIST SILENCIOSA + CONTROL JEFES + DIAGONAL)
+-- PILOTO AÉREO PARABÓLICO V16.3 (PISO BLINDADO + CONTROL OLEADA + WHITELIST)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -144,20 +144,20 @@ local Config = {
     AnchorZombieRadius = 40.0,
     RoofEdgeMargin = 5.0,
 
-    -- Radar Directo de Proyectiles (-20% distancia extra + tope para mantener virus)
+    -- Radar Directo de Proyectiles y Topes Anti-Reciclaje de Oleada
     AutoDodgeObjects = true,
     DodgeMissilesEnabled = true,
     MissileDodgeMode = "DiagUp",    -- "Normal3D", "DiagUp", "RocketUp", "SpikeToSafe"
     BossExtraHeight = 10,
-    RadarHorizRadius = 53,          -- Reducido ~20% desde 66
-    RadarDownDepth = 68,            -- Reducido ~20% desde 80
-    DodgeTriggerDist = 32,          -- Reducido 20% desde 40 (Spit queda en 24 studs)
+    RadarHorizRadius = 68,
+    RadarDownDepth = 85,
+    DodgeTriggerDist = 42,          -- 42 studs para misiles (~31 studs para Spit)
     DodgeBurstSpeed = 78,
     DodgeSideStuds = 34,
     DodgeUpStuds = 18,
     DodgeHoldSeconds = 1.6,
-    MaxDodgeRadiusFromAnchor = 105, -- Tope de alejamiento para no perder la infección del virus
-    MaxDodgeHeightY = 160,          -- Techo máximo de altura en esquiva diagonal
+    MaxDodgeRadiusFromAnchor = 125, -- Evita cruzar los ~240 studs donde el servidor recicla los zombis
+    MaxDodgeHeightY = 170,          -- Techo máximo de altura en esquiva diagonal
 
     -- Poder 5 ("Anulación del Sistema") + Verificación de 3 Jefes cada 3s
     AutoWeaponCycle = true,
@@ -168,8 +168,8 @@ local Config = {
     Power5Interval = 120,
     Power5CastWait = 0.18,
     EquipSlot2Default = true,
-    BossWeaponCheckRange = 220,     -- Radio (100-300) para verificar Cyborg/Tyrant/Experiment vivos
-    BossWeaponCheckInterval = 3.0   -- Revisión cada 3 segundos para evitar lag
+    BossWeaponCheckRange = 220,
+    BossWeaponCheckInterval = 3.0
 }
 
 local State = {
@@ -708,7 +708,6 @@ task.spawn(function()
         end
     end)
 
-    -- Bucle ligero cada 3 segundos para comprobar Cyborg / Tyrant / Experiment
     while _G.PilotV14_Running do
         task.wait(Config.BossWeaponCheckInterval)
         if Config.Active then
@@ -797,7 +796,7 @@ local function evaluateDirectRadar(myPos, now)
             if horizDist <= Config.RadarHorizRadius and math.abs(vertDiff) <= Config.RadarDownDepth then
                 local vel = data.estVel
                 local speed = vel.Magnitude
-                local futurePos = pPos + (vel * 0.35)
+                local futurePos = pPos + (vel * 0.40)
                 local futureDist = (futurePos - myPos).Magnitude
                 local effectiveDist = math.min(dist3D, futureDist)
 
@@ -808,11 +807,10 @@ local function evaluateDirectRadar(myPos, now)
                     isApproaching = (approachAlignment > 0.25) or (futureDist < dist3D)
                 end
 
-                -- Distancia reducida 20% extra: Missile = DodgeTriggerDist (32), Spit = 75% (24)
                 local triggerDist = (data.type == "Missile") and Config.DodgeTriggerDist or (Config.DodgeTriggerDist * 0.75)
 
                 local shouldTrigger = (effectiveDist <= triggerDist)
-                    or (data.type == "Missile" and isApproaching and dist3D <= (triggerDist + 10))
+                    or (data.type == "Missile" and isApproaching and dist3D <= (triggerDist + 12))
 
                 if shouldTrigger then
                     local priorityWeight = (data.type == "Missile") and 0.60 or 1.0
@@ -1274,7 +1272,6 @@ task.spawn(function()
 
                         local checkAfterCast = getSurvivalTimeSecondsAndLabel()
                         if checkAfterCast and math.abs(checkAfterCast - curSec) >= 0.01 then
-                            -- Si el reloj empieza a correr, primero verificar si Cyborg/Tyrant/Experiment siguen vivos
                             if Config.Weapon2Mode == "NightOnly" then
                                 if State.ThreeBossesAliveInRange then
                                     equipSlot2Only()
@@ -1335,7 +1332,6 @@ task.spawn(function()
                         end
                     end
                 else
-                    -- Tiempo corriendo: primero revisa si Cyborg / Tyrant / Experiment siguen vivos (actualizado cada 3s)
                     if Config.Weapon2Mode == "NightOnly" then
                         if State.ThreeBossesAliveInRange then
                             equipSlot2Only()
@@ -1381,7 +1377,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 6. FÍSICA PARABÓLICA V16.2
+-- 6. FÍSICA PARABÓLICA V16.3 (PISO BLINDADO NEVER-BELOW-ANCHOR-Y)
 -- ==============================================================================
 
 local function resetPhysicsCompletely()
@@ -1686,6 +1682,9 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         clearDodgeLatch()
         local rem = math.max(0, State.RubberWaitUntil - now)
         State.StatusText = string.format("⏳ Rubberband (#%d): Volviendo al punto en %.2fs...", State.RubberbandCount, rem)
+        -- Nunca dejar que baje por debajo de la altura del punto de partida durante el cooldown
+        local safeVelY = (root.Position.Y < (anchor.Y + 1.0)) and Config.JumpImpulseY or math.clamp(root.AssemblyLinearVelocity.Y, -20, 15)
+        root.AssemblyLinearVelocity = Vector3.new(0, safeVelY, 0)
         if now >= State.RubberWaitUntil then
             State.LastRealPos = root.Position
             State.Phase = "ReturningToStart"
@@ -1730,8 +1729,11 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         local dangerTag = State.TyrantNearAnchor and "⚠️TYRANT!" or string.format("Zombis:%d", State.AnchorZombiesNear)
         State.StatusText = string.format("🚶 Volviendo a punto seguro (%.1fm) | %s", distToAnchor, dangerTag)
 
+        -- Si está por debajo de la altura del punto de partida, impulsar hacia arriba para nunca caer por debajo
+        local retVelY = (root.Position.Y < (anchor.Y + 0.5)) and Config.JumpImpulseY or math.clamp(root.AssemblyLinearVelocity.Y, -25, 25)
+
         if distToAnchor <= 2.4 or (now - State.AirStartTime) >= 1.8 then
-            root.AssemblyLinearVelocity = Vector3.new(0, math.clamp(root.AssemblyLinearVelocity.Y, -25, 5), 0)
+            root.AssemblyLinearVelocity = Vector3.new(0, retVelY, 0)
             State.Phase = "ClimbingInPlace"
             State.LastJumpPulse = 0
             return
@@ -1740,7 +1742,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         local walkSpeed = State.TyrantNearAnchor and 28.0 or 24.0
         local walkDir = (toAnchorXZ.Unit * walkSpeed) + zombieSteer
         local walkVel = (walkDir.Magnitude > 0.1) and (walkDir.Unit * walkSpeed) or Vector3.zero
-        root.AssemblyLinearVelocity = Vector3.new(walkVel.X, math.clamp(root.AssemblyLinearVelocity.Y, -35, 25), walkVel.Z)
+        root.AssemblyLinearVelocity = Vector3.new(walkVel.X, retVelY, walkVel.Z)
         hum:Move(walkVel.Unit, false)
         if walkVel.Magnitude > 1.0 then
             root.CFrame = CFrame.lookAt(root.Position, root.Position + walkVel.Unit)
@@ -1749,17 +1751,25 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     end
 
     -- ==========================================================================
-    -- EJECUCIÓN DE MODOS ESPECIALES DE ESQUIVA DE MISILES (CON TOPES PARA VIRUS)
+    -- EJECUCIÓN DE MODOS ESPECIALES DE ESQUIVA DE MISILES (NUNCA BAJA DE ANCHOR.Y)
     -- ==========================================================================
     if State.DodgeLatched and (State.Phase == "ClimbingInPlace" or State.Phase == "Advancing" or State.Phase == "Pattern") then
         local dMode = State.ActiveDodgeMode
         local burstSpd = math.max(Config.DodgeBurstSpeed, 75)
+        local absoluteFloorY = math.max(anchor.Y + 6.0, Config.MinCruiseY)
 
         if dMode == "RocketUp" then
             State.StatusText = string.format("🚀 COHETE ARRIBA (%s) -> ESPERANDO RUBBER!", State.LastThreatName)
             State.LastJumpPulse = now
             hum:ChangeState(Enum.HumanoidStateType.Jumping)
-            local targetVelY = (root.Position.Y < Config.MaxDodgeHeightY) and math.max(Config.JumpImpulseY + 22, 74) or 28
+            local targetVelY
+            if root.Position.Y < absoluteFloorY then
+                targetVelY = math.max(Config.JumpImpulseY + 22, 74)
+            elseif root.Position.Y < Config.MaxDodgeHeightY then
+                targetVelY = math.max(Config.JumpImpulseY + 18, 70)
+            else
+                targetVelY = (root.AssemblyLinearVelocity.Y < 10) and 42 or 24
+            end
             root.AssemblyLinearVelocity = Vector3.new(0, targetVelY, 0)
             return
 
@@ -1774,11 +1784,11 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             else
                 State.SpikeReachedApex = true
                 local safeAnchor = getSafeAnchorTargetAndSteer(myPos, anchor)
-                local safeTarget = safeAnchor + Vector3.new(0, 3.5, 0)
+                local safeTarget = safeAnchor + Vector3.new(0, 4.5, 0)
                 local toSafe = safeTarget - root.Position
                 local distSafe = toSafe.Magnitude
-                State.StatusText = string.format("🛡️ BAJANDO RÁPIDO A PUNTO SEGURO (%.0fm) [RUBBER]", distSafe)
-                if distSafe > 2.5 then
+                State.StatusText = string.format("🛡️ BAJANDO A PUNTO SEGURO (%.0fm) [RUBBER]", distSafe)
+                if distSafe > 2.5 and root.Position.Y > (anchor.Y + 3.0) then
                     local diveVel = toSafe.Unit * math.max(burstSpd + 15, 92)
                     root.AssemblyLinearVelocity = diveVel
                     local flatDir = Vector3.new(diveVel.X, 0, diveVel.Z)
@@ -1786,18 +1796,18 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
                         root.CFrame = CFrame.lookAt(root.Position, root.Position + flatDir.Unit)
                     end
                 else
-                    root.AssemblyLinearVelocity = Vector3.new(0, math.clamp(root.AssemblyLinearVelocity.Y, -25, 0), 0)
+                    local holdY = (root.Position.Y < (anchor.Y + 3.0)) and Config.JumpImpulseY or 0
+                    root.AssemblyLinearVelocity = Vector3.new(0, holdY, 0)
                 end
                 return
             end
 
         elseif dMode == "DiagUp" then
-            -- Diagonal continua 180° respetando radio máximo y techo Y para no perder el virus en zombis
+            -- Diagonal continua 180° respetando piso mínimo, radio máximo y techo Y
             local fromAnchorXZ = Vector3.new(root.Position.X - anchor.X, 0, root.Position.Z - anchor.Z)
             local distFromAnchor = fromAnchorXZ.Magnitude
             local clampedDir = clampHorizToForward180(State.DodgeOffset, fwdDir)
 
-            -- Si alcanzó el radio máximo desde el punto inicial, gira tangencialmente para no alejarse de los zombis
             if distFromAnchor >= Config.MaxDodgeRadiusFromAnchor and fromAnchorXZ.Magnitude > 0.5 then
                 local radialOut = fromAnchorXZ.Unit
                 local tangent = Vector3.new(-radialOut.Z, 0, radialOut.X) * State.MissileJinkSign
@@ -1808,12 +1818,14 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             State.LastJumpPulse = now
             hum:ChangeState(Enum.HumanoidStateType.Jumping)
 
-            -- Sube en diagonal hasta MaxDodgeHeightY y luego mantiene sustentación sin irse a Y=400
+            -- Blindaje absoluto: jamás baja de absoluteFloorY (MinCruiseY / anchor.Y + 6)
             local climbVelY
-            if root.Position.Y < Config.MaxDodgeHeightY then
+            if root.Position.Y < absoluteFloorY then
+                climbVelY = math.max(Config.JumpImpulseY + 14, 66)
+            elseif root.Position.Y < Config.MaxDodgeHeightY then
                 climbVelY = math.max(Config.JumpImpulseY + 10, 62)
             else
-                climbVelY = (root.AssemblyLinearVelocity.Y < 8) and 38 or math.min(root.AssemblyLinearVelocity.Y, 24)
+                climbVelY = (root.AssemblyLinearVelocity.Y < 10) and 42 or math.min(root.AssemblyLinearVelocity.Y, 24)
             end
 
             State.StatusText = string.format("↗️ DIAGONAL 180° (R:%.0f/%d Y:%.0f/%d)", distFromAnchor, Config.MaxDodgeRadiusFromAnchor, root.Position.Y, Config.MaxDodgeHeightY)
@@ -1950,7 +1962,8 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     end
 
     local curVelY = math.clamp(root.AssemblyLinearVelocity.Y, -35, Config.JumpImpulseY + 10)
-    local minSafeY = math.max(targetWp.Y + bossBoost, Config.MinCruiseY + bossBoost)
+    -- Garantiza que nunca baje ni por debajo de MinCruiseY ni por debajo de anchor.Y + 6
+    local minSafeY = math.max(targetWp.Y + bossBoost, Config.MinCruiseY + bossBoost, anchor.Y + 6.0)
     local maxSafeY = Config.MaxCruiseY + bossBoost
 
     if State.Phase == "ReturningToRoof" then
@@ -2000,7 +2013,7 @@ local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.35, 0)
 FloatBtn.BackgroundColor3 = Color3.fromRGB(20, 125, 175)
-FloatBtn.Text = "✈️\nV16.2"
+FloatBtn.Text = "✈️\nV16.3"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -2022,7 +2035,7 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 34)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 29, 40)
-TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V16.2 | CONTROL JEFES + VIRUS SEGURO"
+TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V16.3 | PISO BLINDADO + CONTROL OLEADA"
 TitleBar.TextColor3 = Color3.fromRGB(0, 235, 255)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
@@ -2499,16 +2512,16 @@ createStepper(RadarPage, 94, "⬆️ ALTURA EXTRA AL DETECTAR JEFES",
     false
 )
 
-createStepper(RadarPage, 148, "🧿 RADIO MÁX. ESCAPE DESDE INICIO (MANTENER VIRUS)",
+createStepper(RadarPage, 148, "🧿 RADIO MÁX. ESCAPE DESDE INICIO (OLEADA)",
     function() return string.format("Actual: %d studs máx. desde el punto inicial", Config.MaxDodgeRadiusFromAnchor) end,
-    function() Config.MaxDodgeRadiusFromAnchor = math.max(50, Config.MaxDodgeRadiusFromAnchor - 5) end,
-    function() Config.MaxDodgeRadiusFromAnchor = math.min(200, Config.MaxDodgeRadiusFromAnchor + 5) end,
+    function() Config.MaxDodgeRadiusFromAnchor = math.max(20, Config.MaxDodgeRadiusFromAnchor - 5) end,
+    function() Config.MaxDodgeRadiusFromAnchor = math.min(220, Config.MaxDodgeRadiusFromAnchor + 5) end,
     false
 )
 
 createStepper(RadarPage, 202, "🏔️ TECHO MÁX. ALTURA EN ESQUIVA (Y)",
     function() return string.format("Actual: Máx Y=%d en esquiva diagonal", Config.MaxDodgeHeightY) end,
-    function() Config.MaxDodgeHeightY = math.max(130, Config.MaxDodgeHeightY - 5) end,
+    function() Config.MaxDodgeHeightY = math.max(110, Config.MaxDodgeHeightY - 5) end,
     function() Config.MaxDodgeHeightY = math.min(240, Config.MaxDodgeHeightY + 5) end,
     false
 )
@@ -2536,7 +2549,7 @@ createStepper(RadarPage, 364, "⬇️ VIGILANCIA CONSTANTE HACIA ABAJO (STUDS)",
 
 createStepper(RadarPage, 418, "🚨 DISTANCIA DE ESQUIVA INMEDIATA (MISIL / SPIT)",
     function() return string.format("Actual: Misil <%d studs | Spit <%d studs", Config.DodgeTriggerDist, math.floor(Config.DodgeTriggerDist * 0.75)) end,
-    function() Config.DodgeTriggerDist = math.max(12, Config.DodgeTriggerDist - 2) end,
+    function() Config.DodgeTriggerDist = math.max(15, Config.DodgeTriggerDist - 2) end,
     function() Config.DodgeTriggerDist = math.min(90, Config.DodgeTriggerDist + 2) end,
     false
 )
@@ -2824,23 +2837,23 @@ MissileDodgeToggleBtn.MouseButton1Click:Connect(function()
     end
 end)
 
-createStepper(ConfigPage, 1068, "🧿 RADIO MÁX. ESCAPE DESDE INICIO (MANTENER VIRUS)",
+createStepper(ConfigPage, 1068, "🧿 RADIO MÁX. ESCAPE DESDE INICIO (OLEADA)",
     function() return string.format("Actual: %d studs máx. desde el punto inicial", Config.MaxDodgeRadiusFromAnchor) end,
-    function() Config.MaxDodgeRadiusFromAnchor = math.max(50, Config.MaxDodgeRadiusFromAnchor - 5) end,
-    function() Config.MaxDodgeRadiusFromAnchor = math.min(200, Config.MaxDodgeRadiusFromAnchor + 5) end,
+    function() Config.MaxDodgeRadiusFromAnchor = math.max(20, Config.MaxDodgeRadiusFromAnchor - 5) end,
+    function() Config.MaxDodgeRadiusFromAnchor = math.min(220, Config.MaxDodgeRadiusFromAnchor + 5) end,
     false
 )
 
 createStepper(ConfigPage, 1122, "🏔️ TECHO MÁX. ALTURA EN ESQUIVA (Y)",
     function() return string.format("Actual: Máx Y=%d en esquiva diagonal", Config.MaxDodgeHeightY) end,
-    function() Config.MaxDodgeHeightY = math.max(130, Config.MaxDodgeHeightY - 5) end,
+    function() Config.MaxDodgeHeightY = math.max(110, Config.MaxDodgeHeightY - 5) end,
     function() Config.MaxDodgeHeightY = math.min(240, Config.MaxDodgeHeightY + 5) end,
     false
 )
 
 createStepper(ConfigPage, 1176, "🚨 DISTANCIA DE ESQUIVA (MISIL / SPIT)",
     function() return string.format("Actual: Misil <%d studs | Spit <%d studs", Config.DodgeTriggerDist, math.floor(Config.DodgeTriggerDist * 0.75)) end,
-    function() Config.DodgeTriggerDist = math.max(12, Config.DodgeTriggerDist - 2) end,
+    function() Config.DodgeTriggerDist = math.max(15, Config.DodgeTriggerDist - 2) end,
     function() Config.DodgeTriggerDist = math.min(90, Config.DodgeTriggerDist + 2) end,
     false
 )
