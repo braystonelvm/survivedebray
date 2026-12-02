@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PILOTO AÉREO PARABÓLICO V16.4 (DESPEGUE ÚNICO RÁPIDO + SIN DOBLE SALTO + WHITELIST)
+-- PILOTO AÉREO PARABÓLICO V16.6 (DIAGONAL DOBLE + PERPENDICULAR DOBLE + COMBO 3D)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -115,12 +115,12 @@ local Config = {
     ForwardStuds = 34,
     PatternRadius = 35,
     VerticalDipStuds = 2.0,
-    InitialExitSpeed = 58.0,        -- Salida rápida antes de entrar al círculo
-    FlySpeed = 30.0,                -- Velocidad normal en órbita
+    InitialExitSpeed = 58.0,
+    FlySpeed = 30.0,
     ReturnSpeed = 30.0,
 
     -- Física Parabólica
-    JumpImpulseY = 58.0,            -- Impulso único limpio sin doble rebote
+    JumpImpulseY = 58.0,
     JumpPulseInterval = 0.42,
 
     -- Escudo Anti-Pisada de otros techos
@@ -133,7 +133,7 @@ local Config = {
     MaxAirTimeBeforeReturn = 4.8,
     TouchRoofHoldTime = 1.2,
     RubberbandDetectDist = 12,
-    PostRubberWaitTime = 0.25,      -- Espera breve tras tirón para salir más rápido
+    PostRubberWaitTime = 0.25,
 
     -- Subida manual y rescate automático si cae >40 studs
     ClimbToRoofTimeout = 10.0,
@@ -144,15 +144,18 @@ local Config = {
     AnchorZombieRadius = 40.0,
     RoofEdgeMargin = 5.0,
 
-    -- Radar Directo de Proyectiles y Topes Anti-Reciclaje de Oleada
+    -- Radar Directo de Proyectiles + Esquivas Dobles 3D dentro de Caja
     AutoDodgeObjects = true,
     DodgeMissilesEnabled = true,
-    MissileDodgeMode = "DiagUp",    -- "Normal3D", "DiagUp", "RocketUp", "SpikeToSafe"
+    MissileDodgeMode = "DiagDouble", -- "DiagDouble", "PerpDouble", "ComboPerpDiag", "DiagUp"
+    DiagDuration = 0.70,             -- Duración total repartida en 2 tramos (35% + 35%)
+    DiagReTriggerCooldown = 0.20,    -- Pausa corta para encadenar múltiples grupos de misiles
+    DodgeBoxHalfSize = 95,           -- Caja horizontal centrada en AnchorOrigin (-95..+95 en X y Z)
     BossExtraHeight = 10,
-    RadarHorizRadius = 68,
-    RadarDownDepth = 85,
-    DodgeTriggerDist = 42,
-    DodgeBurstSpeed = 78,
+    RadarHorizRadius = 72,
+    RadarDownDepth = 90,
+    DodgeTriggerDist = 44,
+    DodgeBurstSpeed = 80,
     DodgeSideStuds = 34,
     DodgeUpStuds = 18,
     DodgeHoldSeconds = 1.6,
@@ -201,12 +204,18 @@ local State = {
     ThreeBossesAliveInRange = false,
     ThreeBossesLabel = "Ninguno",
 
-    -- Radar Directo
+    -- Radar Directo y Esquivas Dobles 3D
     DodgeOffset = Vector3.zero,
     DodgeUntil = 0,
     DodgeLatched = false,
-    ActiveDodgeMode = "DiagUp",
+    DiagBlockedUntil = 0,
+    ActiveDodgeMode = "DiagDouble",
     DodgeTriggeredAt = 0,
+    Leg1DirXZ = Vector3.zero,
+    Leg1VertSign = 1,
+    Leg2DirXZ = Vector3.zero,
+    Leg2VertSign = 1,
+    Leg2Computed = false,
     SpikeReachedApex = false,
     IsBurstDodging = false,
     MissileJinkSign = 1,
@@ -538,7 +547,7 @@ local function getSafeAnchorTargetAndSteer(myPos, anchorPos)
 end
 
 -- ==============================================================================
--- 3. RASTREO DIRECTO DE PROYECTILES + 4 MODOS DE ESQUIVA DE MISILES
+-- 3. RASTREO DIRECTO DE PROYECTILES + ESQUIVAS DOBLES 3D EN CAJA
 -- ==============================================================================
 
 local envRayParams = RaycastParams.new()
@@ -721,27 +730,99 @@ local function clearDodgeLatch()
     State.IsBurstDodging = false
     State.DodgeUntil = 0
     State.DodgeTriggeredAt = 0
+    State.Leg1DirXZ = Vector3.zero
+    State.Leg2DirXZ = Vector3.zero
+    State.Leg2Computed = false
     State.SpikeReachedApex = false
 end
 
-local function clampHorizToForward180(rawDir, fwdDir)
-    local flat = Vector3.new(rawDir.X, 0, rawDir.Z)
+-- Mantiene una dirección horizontal dentro de la caja cuadrada centrada en AnchorOrigin
+local function clampDirToBox(myPos, anchorPos, dirXZ, halfBox)
+    local flat = Vector3.new(dirXZ.X, 0, dirXZ.Z)
     if flat.Magnitude < 0.05 then
-        return fwdDir
+        flat = Vector3.new(1, 0, 0)
     end
     flat = flat.Unit
 
-    local dotFwd = flat:Dot(fwdDir)
-    if dotFwd < 0.15 then
-        local lateral = flat - (fwdDir * dotFwd)
-        local forwardPush = math.max(0.25, -dotFwd)
-        local corrected = lateral + (fwdDir * forwardPush)
-        if corrected.Magnitude < 0.05 then
-            return fwdDir
+    if not anchorPos then
+        return flat
+    end
+
+    local probe = myPos + (flat * 22.0)
+    local dx = probe.X - anchorPos.X
+    local dz = probe.Z - anchorPos.Z
+    local outX = math.abs(dx) > halfBox
+    local outZ = math.abs(dz) > halfBox
+
+    if outX or outZ then
+        local toCenter = Vector3.new(anchorPos.X - myPos.X, 0, anchorPos.Z - myPos.Z)
+        if toCenter.Magnitude > 0.5 then
+            local inward = toCenter.Unit
+            local blended = (flat * 0.35) + (inward * 0.85)
+            return (blended.Magnitude > 0.05) and blended.Unit or inward
         end
-        return corrected.Unit
     end
     return flat
+end
+
+-- Revisa misiles activos en 3D y elige la dirección 3D más despejada dentro de la caja y alturas seguras
+local function pickSafest3DDirectionInBox(myPos, anchorPos, candidateDirsXZ, vertSigns, now)
+    local minFloorY = math.max((anchorPos and (anchorPos.Y + 6.0) or 0), Config.MinCruiseY)
+    local maxCeilY = Config.MaxDodgeHeightY
+    local halfBox = Config.DodgeBoxHalfSize
+
+    local hazardPoints = {}
+    for inst, data in pairs(activeHazards) do
+        if inst and inst.Parent then
+            local pPos = inst:IsA("BasePart") and inst.Position or inst:GetPivot().Position
+            local d = (pPos - myPos).Magnitude
+            if d <= 95 then
+                table.insert(hazardPoints, pPos)
+                if data.estVel.Magnitude > 2.0 then
+                    table.insert(hazardPoints, pPos + (data.estVel * 0.28))
+                end
+            end
+        end
+    end
+
+    local bestDirXZ = nil
+    local bestVertSign = 1
+    local bestScore = -math.huge
+
+    for _, rawDir in ipairs(candidateDirsXZ) do
+        local dXZ = clampDirToBox(myPos, anchorPos, rawDir, halfBox)
+        for _, vSign in ipairs(vertSigns) do
+            local predY = myPos.Y + (vSign * 22.0)
+            local validY = (predY >= minFloorY - 4.0) and (predY <= maxCeilY + 8.0)
+            local predPos = Vector3.new(
+                myPos.X + dXZ.X * 26.0,
+                math.clamp(predY, minFloorY, maxCeilY),
+                myPos.Z + dXZ.Z * 26.0
+            )
+
+            local minHazDist = 120.0
+            for _, hp in ipairs(hazardPoints) do
+                local hd = (predPos - hp).Magnitude
+                if hd < minHazDist then
+                    minHazDist = hd
+                end
+            end
+
+            -- Bonus por mantenerse cerca de la zona de la oleada y dentro de límites seguros
+            local anchorDist = anchorPos and (Vector3.new(predPos.X, 0, predPos.Z) - Vector3.new(anchorPos.X, 0, anchorPos.Z)).Magnitude or 0
+            local boxPenalty = (anchorDist > halfBox) and -80 or 0
+            local heightPenalty = (not validY) and -45 or 0
+            local score = minHazDist + boxPenalty + heightPenalty
+
+            if score > bestScore then
+                bestScore = score
+                bestDirXZ = dXZ
+                bestVertSign = vSign
+            end
+        end
+    end
+
+    return bestDirXZ or Vector3.new(1, 0, 0), bestVertSign
 end
 
 local function evaluateDirectRadar(myPos, now)
@@ -750,6 +831,59 @@ local function evaluateDirectRadar(myPos, now)
         State.TrackedHazardCount = 0
         State.DetectedBelowCount = 0
         return
+    end
+
+    local anchorPos = State.AnchorOrigin
+    local totalDiag = math.max(0.24, Config.DiagDuration)
+    local halfDiag = totalDiag * 0.5
+
+    -- Si ya hay una esquiva doble activa, gestionar Tramo 1 -> Tramo 2 en 3D
+    if State.DodgeLatched then
+        local elapsed = now - State.DodgeTriggeredAt
+        if now >= State.DodgeUntil then
+            State.MissileJinkSign = -State.MissileJinkSign
+            State.DiagBlockedUntil = now + Config.DiagReTriggerCooldown
+            clearDodgeLatch()
+        else
+            State.IsBurstDodging = true
+            local dMode = State.ActiveDodgeMode
+            local minFloorY = math.max((anchorPos and (anchorPos.Y + 6.0) or 0), Config.MinCruiseY)
+            local maxCeilY = Config.MaxDodgeHeightY
+
+            if elapsed >= halfDiag then
+                -- Tramo 2 (segunda mitad del tiempo): evalúa misiles en 3D y elige segunda dirección dentro de la caja
+                if not State.Leg2Computed then
+                    State.Leg2Computed = true
+                    local perp1 = Vector3.new(-State.Leg1DirXZ.Z, 0, State.Leg1DirXZ.X)
+                    local cand2 = {
+                        -State.Leg1DirXZ,
+                        perp1 * State.MissileJinkSign,
+                        -perp1 * State.MissileJinkSign,
+                        (perp1 * State.MissileJinkSign) + (DIRECTION_VECTORS[Config.Direction] or Vector3.new(1, 0, 0)) * 0.5
+                    }
+                    local vSigns2 = (myPos.Y >= maxCeilY - 6) and {-1, 1} or {1, -1}
+                    local safe2XZ, safe2V = pickSafest3DDirectionInBox(myPos, anchorPos, cand2, vSigns2, now)
+                    State.Leg2DirXZ = safe2XZ
+                    State.Leg2VertSign = safe2V
+                end
+
+                local yBoost2 = (myPos.Y < minFloorY + 6) and 28 or ((State.Leg2VertSign > 0 and myPos.Y < maxCeilY) and 22 or -14)
+                State.DodgeOffset = Vector3.new(
+                    State.Leg2DirXZ.X * (Config.DodgeSideStuds + 6),
+                    yBoost2,
+                    State.Leg2DirXZ.Z * (Config.DodgeSideStuds + 6)
+                )
+            else
+                -- Tramo 1 (primera mitad del tiempo)
+                local yBoost1 = (myPos.Y < minFloorY + 6) and 28 or ((State.Leg1VertSign > 0 and myPos.Y < maxCeilY) and 24 or -12)
+                State.DodgeOffset = Vector3.new(
+                    State.Leg1DirXZ.X * (Config.DodgeSideStuds + 8),
+                    yBoost1,
+                    State.Leg1DirXZ.Z * (Config.DodgeSideStuds + 8)
+                )
+            end
+            return
+        end
     end
 
     local closestThreatPos = nil
@@ -803,15 +937,19 @@ local function evaluateDirectRadar(myPos, now)
                 if speed > 3.0 and dist3D > 0.1 then
                     local dirToMe = offsetToMe.Unit
                     local approachAlignment = vel.Unit:Dot(dirToMe)
-                    isApproaching = (approachAlignment > 0.25) or (futureDist < dist3D)
+                    isApproaching = (approachAlignment > 0.20) or (futureDist < dist3D)
                 end
 
                 local triggerDist = (data.type == "Missile") and Config.DodgeTriggerDist or (Config.DodgeTriggerDist * 0.75)
 
                 local shouldTrigger = (effectiveDist <= triggerDist)
-                    or (data.type == "Missile" and isApproaching and dist3D <= (triggerDist + 12))
+                    or (data.type == "Missile" and isApproaching and dist3D <= (triggerDist + 14))
 
                 if shouldTrigger then
+                    -- Si hay un misil muy cerca (<26 studs), ignora el cooldown corto para no comer el impacto
+                    if data.type == "Missile" and now < State.DiagBlockedUntil and dist3D > 26.0 then
+                        continue
+                    end
                     local priorityWeight = (data.type == "Missile") and 0.60 or 1.0
                     local score = effectiveDist * priorityWeight
                     if score < closestScore then
@@ -834,75 +972,65 @@ local function evaluateDirectRadar(myPos, now)
     if closestThreatPos and closestType then
         local awayHoriz = Vector3.new(myPos.X - closestThreatPos.X, 0, myPos.Z - closestThreatPos.Z)
         local awayUnit = (awayHoriz.Magnitude > 0.2) and awayHoriz.Unit or fwdDir
-        local sideDir = awayUnit
+        local perpDir = Vector3.new(-awayUnit.Z, 0, awayUnit.X)
 
         if closestVel.Magnitude > 3.0 then
             local velHoriz = Vector3.new(closestVel.X, 0, closestVel.Z)
             if velHoriz.Magnitude > 0.5 then
-                local perp = Vector3.new(-velHoriz.Z, 0, velHoriz.X).Unit
-                if closestType == "Missile" then
-                    sideDir = ((perp * State.MissileJinkSign) + (awayUnit * 0.75)).Unit
-                else
-                    sideDir = (perp:Dot(awayUnit) >= 0) and perp or -perp
-                end
+                perpDir = Vector3.new(-velHoriz.Z, 0, velHoriz.X).Unit
             end
-        else
-            local perpAway = Vector3.new(-awayUnit.Z, 0, awayUnit.X)
-            sideDir = ((perpAway * State.MissileJinkSign) + awayUnit).Unit
         end
 
-        local chosenMode = (closestType == "Missile") and Config.MissileDodgeMode or "Normal3D"
-        if not State.DodgeLatched then
-            State.DodgeTriggeredAt = now
-            State.SpikeReachedApex = false
-        end
+        local chosenMode = (closestType == "Missile") and Config.MissileDodgeMode or "DiagDouble"
+        State.DodgeTriggeredAt = now
+        State.SpikeReachedApex = false
+        State.Leg2Computed = false
         State.ActiveDodgeMode = chosenMode
 
-        if chosenMode == "DiagUp" then
-            local rawDiag = (awayUnit * 0.75) + (sideDir * 0.65) + (fwdDir * 0.45)
-            local diagDir = clampHorizToForward180(rawDiag, fwdDir)
-            State.DodgeOffset = Vector3.new(
-                diagDir.X * (Config.DodgeSideStuds + 8),
-                math.max(24, Config.DodgeUpStuds + 14),
-                diagDir.Z * (Config.DodgeSideStuds + 8)
-            )
-        elseif chosenMode == "RocketUp" then
-            State.DodgeOffset = Vector3.new(0, math.max(35, Config.DodgeUpStuds + 22), 0)
-        elseif chosenMode == "SpikeToSafe" then
-            State.DodgeOffset = Vector3.new(0, math.max(32, Config.DodgeUpStuds + 20), 0)
+        local vSigns1 = (closestThreatPos.Y > myPos.Y + 6) and {-1, 1} or {1, -1}
+
+        if chosenMode == "PerpDouble" then
+            -- Perpendicular Doble 3D: dos cortes a 90° en 3D dentro de la caja
+            local c1 = {perpDir * State.MissileJinkSign, -perpDir * State.MissileJinkSign}
+            local d1XZ, d1V = pickSafest3DDirectionInBox(myPos, anchorPos, c1, vSigns1, now)
+            State.Leg1DirXZ = d1XZ
+            State.Leg1VertSign = d1V
+            State.Leg2DirXZ = -d1XZ
+            State.Leg2VertSign = -d1V
+            State.DodgeUntil = now + totalDiag
+
+        elseif chosenMode == "ComboPerpDiag" then
+            -- Combinado (Perpendicular + Diagonal): 1er tramo perpendicular al misil, 2do tramo diagonal 3D
+            local c1 = {perpDir * State.MissileJinkSign, -perpDir * State.MissileJinkSign}
+            local d1XZ, d1V = pickSafest3DDirectionInBox(myPos, anchorPos, c1, vSigns1, now)
+            State.Leg1DirXZ = d1XZ
+            State.Leg1VertSign = d1V
+            local diag2 = ((perpDir * -State.MissileJinkSign) + (awayUnit * 0.70) + (fwdDir * 0.35)).Unit
+            State.Leg2DirXZ = clampDirToBox(myPos, anchorPos, diag2, Config.DodgeBoxHalfSize)
+            State.Leg2VertSign = -d1V
+            State.DodgeUntil = now + totalDiag
+
         else
-            local upBoost = math.max(
-                Config.DodgeUpStuds,
-                (closestType == "Missile") and (Config.DodgeUpStuds + 8) or (Config.DodgeUpStuds + 4)
-            )
-            State.DodgeOffset = Vector3.new(
-                sideDir.X * Config.DodgeSideStuds,
-                math.max(0, upBoost),
-                sideDir.Z * Config.DodgeSideStuds
-            )
+            -- DiagDouble / DiagUp: Diagonal Doble 3D dentro de la caja
+            local diag1A = ((awayUnit * 0.70) + (perpDir * State.MissileJinkSign * 0.75) + (fwdDir * 0.30)).Unit
+            local diag1B = ((awayUnit * 0.70) - (perpDir * State.MissileJinkSign * 0.75) + (fwdDir * 0.30)).Unit
+            local d1XZ, d1V = pickSafest3DDirectionInBox(myPos, anchorPos, {diag1A, diag1B}, vSigns1, now)
+            State.Leg1DirXZ = d1XZ
+            State.Leg1VertSign = d1V
+            local diag2 = ((-perpDir * State.MissileJinkSign * 0.85) + (awayUnit * 0.45) + (fwdDir * 0.25)).Unit
+            State.Leg2DirXZ = clampDirToBox(myPos, anchorPos, diag2, Config.DodgeBoxHalfSize)
+            State.Leg2VertSign = -d1V
+            State.DodgeUntil = now + totalDiag
         end
 
+        State.DodgeOffset = Vector3.new(
+            State.Leg1DirXZ.X * (Config.DodgeSideStuds + 8),
+            (State.Leg1VertSign > 0) and math.max(24, Config.DodgeUpStuds + 14) or -12,
+            State.Leg1DirXZ.Z * (Config.DodgeSideStuds + 8)
+        )
         State.DodgeLatched = true
         State.IsBurstDodging = true
-        State.DodgeUntil = math.huge
         State.LastThreatName = string.format("%s (%.0fm)", closestType, closestRealDist)
-    elseif State.DodgeLatched then
-        State.IsBurstDodging = true
-        if State.ActiveDodgeMode == "DiagUp" then
-            local clamped = clampHorizToForward180(State.DodgeOffset, fwdDir)
-            State.DodgeOffset = Vector3.new(
-                clamped.X * (Config.DodgeSideStuds + 8),
-                math.max(24, Config.DodgeUpStuds + 14),
-                clamped.Z * (Config.DodgeSideStuds + 8)
-            )
-        elseif State.ActiveDodgeMode == "Normal3D" then
-            if State.DodgeOffset.Magnitude < 1.0 then
-                local side = Vector3.new(-fwdDir.Z, 0, fwdDir.X) * State.MissileJinkSign
-                State.DodgeOffset = Vector3.new(side.X * Config.DodgeSideStuds, math.max(8, Config.DodgeUpStuds), side.Z * Config.DodgeSideStuds)
-            else
-                State.DodgeOffset = Vector3.new(State.DodgeOffset.X, math.max(8, State.DodgeOffset.Y), State.DodgeOffset.Z)
-            end
-        end
     end
 end
 
@@ -1376,7 +1504,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 6. FÍSICA PARABÓLICA V16.4 (DESPEGUE ÚNICO RÁPIDO SIN DOBLE SALTO)
+-- 6. FÍSICA PARABÓLICA V16.6 (EJECUCIÓN DE ESQUIVAS DOBLES 3D EN CAJA)
 -- ==============================================================================
 
 local function resetPhysicsCompletely()
@@ -1391,6 +1519,7 @@ local function resetPhysicsCompletely()
     State.GroundedConfirmedSince = nil
     State.RoofAvoidJumpNeeded = false
     State.WallSideDodge = Vector3.zero
+    State.DiagBlockedUntil = 0
     clearDodgeLatch()
 
     if updateClimbButtonVisual then
@@ -1727,7 +1856,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         local dangerTag = State.TyrantNearAnchor and "⚠️TYRANT!" or string.format("Zombis:%d", State.AnchorZombiesNear)
         State.StatusText = string.format("🚶 Ajustando posición (%.1fm) | %s", distToAnchor, dangerTag)
 
-        -- Si ya estás cerca del punto seguro (<= 10 studs) y sin peligros pegados, despega de inmediato sin hacer doble pausa
         if (distToAnchor <= 10.0 and zombieSteer.Magnitude < 1.0) or distToAnchor <= 2.4 or (now - State.AirStartTime) >= 1.2 then
             State.Phase = "ClimbingInPlace"
             State.LastJumpPulse = 0
@@ -1747,88 +1875,49 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     end
 
     -- ==========================================================================
-    -- EJECUCIÓN DE MODOS ESPECIALES DE ESQUIVA DE MISILES (NUNCA BAJA DE ANCHOR.Y)
+    -- EJECUCIÓN DE ESQUIVAS DOBLES 3D (DIAGONAL DOBLE / PERPENDICULAR DOBLE / COMBO)
     -- ==========================================================================
     if State.DodgeLatched and (State.Phase == "ClimbingInPlace" or State.Phase == "Advancing" or State.Phase == "Pattern") then
-        local dMode = State.ActiveDodgeMode
+        local totalDiag = math.max(0.24, Config.DiagDuration)
+        local halfDiag = totalDiag * 0.5
+        local elapsed = now - State.DodgeTriggeredAt
+        local isLeg2 = (elapsed >= halfDiag)
+        local activeDirXZ = isLeg2 and State.Leg2DirXZ or State.Leg1DirXZ
+        local activeVertSign = isLeg2 and State.Leg2VertSign or State.Leg1VertSign
+
+        local safeDirXZ = clampDirToBox(myPos, anchor, activeDirXZ, Config.DodgeBoxHalfSize)
         local burstSpd = math.max(Config.DodgeBurstSpeed, 75)
-        local absoluteFloorY = math.max(anchor.Y + 6.0, Config.MinCruiseY)
+        local hVel = safeDirXZ * burstSpd
 
-        if dMode == "RocketUp" then
-            State.StatusText = string.format("🚀 COHETE ARRIBA (%s) -> ESPERANDO RUBBER!", State.LastThreatName)
-            State.LastJumpPulse = now
-            hum:ChangeState(Enum.HumanoidStateType.Jumping)
-            local targetVelY
-            if root.Position.Y < absoluteFloorY then
-                targetVelY = math.max(Config.JumpImpulseY + 22, 74)
-            elseif root.Position.Y < Config.MaxDodgeHeightY then
-                targetVelY = math.max(Config.JumpImpulseY + 18, 70)
-            else
-                targetVelY = (root.AssemblyLinearVelocity.Y < 10) and 42 or 24
-            end
-            root.AssemblyLinearVelocity = Vector3.new(0, targetVelY, 0)
-            return
+        local minFloorY = math.max(anchor.Y + 6.0, Config.MinCruiseY)
+        local maxCeilY = Config.MaxDodgeHeightY
 
-        elseif dMode == "SpikeToSafe" then
-            local elapsedDodge = now - State.DodgeTriggeredAt
-            if not State.SpikeReachedApex and elapsedDodge < 0.42 then
-                State.StatusText = string.format("⚡ PICO ARRIBA (%s) -> PUNTO SEGURO!", State.LastThreatName)
-                State.LastJumpPulse = now
-                hum:ChangeState(Enum.HumanoidStateType.Jumping)
-                root.AssemblyLinearVelocity = Vector3.new(0, math.max(Config.JumpImpulseY + 32, 84), 0)
-                return
-            else
-                State.SpikeReachedApex = true
-                local safeAnchor = getSafeAnchorTargetAndSteer(myPos, anchor)
-                local safeTarget = safeAnchor + Vector3.new(0, 4.5, 0)
-                local toSafe = safeTarget - root.Position
-                local distSafe = toSafe.Magnitude
-                State.StatusText = string.format("🛡️ BAJANDO A PUNTO SEGURO (%.0fm) [RUBBER]", distSafe)
-                if distSafe > 2.5 and root.Position.Y > (anchor.Y + 3.0) then
-                    local diveVel = toSafe.Unit * math.max(burstSpd + 15, 92)
-                    root.AssemblyLinearVelocity = diveVel
-                    local flatDir = Vector3.new(diveVel.X, 0, diveVel.Z)
-                    if flatDir.Magnitude > 1.0 then
-                        root.CFrame = CFrame.lookAt(root.Position, root.Position + flatDir.Unit)
-                    end
-                else
-                    local holdY = (root.Position.Y < (anchor.Y + 3.0)) and Config.JumpImpulseY or 0
-                    root.AssemblyLinearVelocity = Vector3.new(0, holdY, 0)
-                end
-                return
-            end
+        State.LastJumpPulse = now
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
 
-        elseif dMode == "DiagUp" then
-            local fromAnchorXZ = Vector3.new(root.Position.X - anchor.X, 0, root.Position.Z - anchor.Z)
-            local distFromAnchor = fromAnchorXZ.Magnitude
-            local clampedDir = clampHorizToForward180(State.DodgeOffset, fwdDir)
-
-            if distFromAnchor >= Config.MaxDodgeRadiusFromAnchor and fromAnchorXZ.Magnitude > 0.5 then
-                local radialOut = fromAnchorXZ.Unit
-                local tangent = Vector3.new(-radialOut.Z, 0, radialOut.X) * State.MissileJinkSign
-                clampedDir = clampHorizToForward180(tangent, fwdDir)
-            end
-
-            local hVel = clampedDir * burstSpd
-            State.LastJumpPulse = now
-            hum:ChangeState(Enum.HumanoidStateType.Jumping)
-
-            local climbVelY
-            if root.Position.Y < absoluteFloorY then
-                climbVelY = math.max(Config.JumpImpulseY + 14, 66)
-            elseif root.Position.Y < Config.MaxDodgeHeightY then
-                climbVelY = math.max(Config.JumpImpulseY + 10, 62)
-            else
-                climbVelY = (root.AssemblyLinearVelocity.Y < 10) and 42 or math.min(root.AssemblyLinearVelocity.Y, 24)
-            end
-
-            State.StatusText = string.format("↗️ DIAGONAL 180° (R:%.0f/%d Y:%.0f/%d)", distFromAnchor, Config.MaxDodgeRadiusFromAnchor, root.Position.Y, Config.MaxDodgeHeightY)
-            root.AssemblyLinearVelocity = Vector3.new(hVel.X, climbVelY, hVel.Z)
-            if hVel.Magnitude > 1.0 then
-                root.CFrame = CFrame.lookAt(root.Position, root.Position + hVel.Unit)
-            end
-            return
+        local velY
+        if root.Position.Y < minFloorY then
+            velY = math.max(Config.JumpImpulseY + 14, 66)
+        elseif activeVertSign > 0 and root.Position.Y < maxCeilY then
+            velY = math.max(Config.JumpImpulseY + 10, 62)
+        elseif activeVertSign < 0 and root.Position.Y > (minFloorY + 12) then
+            velY = math.max(18, Config.JumpImpulseY * 0.45)
+        else
+            velY = (root.AssemblyLinearVelocity.Y < 10) and 42 or math.min(root.AssemblyLinearVelocity.Y, 24)
         end
+
+        local legNum = isLeg2 and 2 or 1
+        local remLeg = isLeg2 and math.max(0, State.DodgeUntil - now) or math.max(0, halfDiag - elapsed)
+        State.StatusText = string.format(
+            "🔀 %s [T%d %.2fs] %s (Y:%.0f)",
+            State.ActiveDodgeMode, legNum, remLeg, State.LastThreatName, root.Position.Y
+        )
+
+        root.AssemblyLinearVelocity = Vector3.new(hVel.X, velY, hVel.Z)
+        if hVel.Magnitude > 1.0 then
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + hVel.Unit)
+        end
+        return
     end
 
     -- ==========================================================================
@@ -1845,19 +1934,17 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
     local takeoffTargetY = math.max(anchor.Y + Config.VerticalTakeoffStuds, Config.MinCruiseY) + bossBoost
 
     if State.Phase == "ClimbingInPlace" then
-        -- Despegue único limpio combinado con avance inmediato (sin quedarse dando 2 saltitos en el sitio)
         local dodgeHoriz = Vector3.new(State.DodgeOffset.X, 0, State.DodgeOffset.Z)
         local exitDir = (dodgeHoriz.Magnitude > 0.5) and dodgeHoriz.Unit or fwdDir
         local finalHoriz = exitDir * moveSpeed
 
         if State.IsBurstDodging or State.DodgeLatched then
-            State.StatusText = string.format("🚨 ¡ESQUIVA CONTINUA %s HASTA RUBBER!", State.LastThreatName)
+            State.StatusText = string.format("🚨 ¡ESQUIVA DOBLE 3D %s!", State.LastThreatName)
         else
             State.StatusText = string.format("🚀 Salida rápida (Y:%.0f / %.0f | Vel:%.0f)", root.Position.Y, takeoffTargetY, moveSpeed)
         end
 
         local curVelY = math.clamp(root.AssemblyLinearVelocity.Y, -30, Config.JumpImpulseY + 12)
-        -- Solo vuelve a impulsar cuando haya pasado el intervalo completo (0.42s) o la velocidad vertical haya caído bajo 8
         if State.LastJumpPulse == 0 or ((now - State.LastJumpPulse) >= 0.42 and curVelY < 10) or State.IsBurstDodging or State.DodgeLatched then
             State.LastJumpPulse = now
             curVelY = (State.IsBurstDodging or State.DodgeLatched) and (Config.JumpImpulseY + 10) or (Config.JumpImpulseY + 6)
@@ -1903,7 +1990,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         end
 
         if State.IsBurstDodging or State.DodgeLatched then
-            State.StatusText = string.format("🚨 ¡ESQUIVA 3D FIJA (%s) HASTA RUBBER!", State.LastThreatName)
+            State.StatusText = string.format("🚨 ¡ESQUIVA DOBLE 3D %s!", State.LastThreatName)
         else
             State.StatusText = string.format("⚡ Salida rápida %s (%.0f st/s) | Y:%.0f", Config.Direction, moveSpeed, root.Position.Y)
         end
@@ -1925,7 +2012,7 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         targetWp = (wps[State.CurrentWpIndex] or advanceDest) + State.DodgeOffset + State.WallSideDodge
 
         if State.IsBurstDodging or State.DodgeLatched then
-            State.StatusText = string.format("🚨 ¡ESQUIVA 3D FIJA (%s) HASTA RUBBER!", State.LastThreatName)
+            State.StatusText = string.format("🚨 ¡ESQUIVA DOBLE 3D %s!", State.LastThreatName)
         elseif State.HasBossActive then
             State.StatusText = string.format("⚠️ %s (+%dm) | %s | Vel:%.0f", State.ActiveBossLabel, Config.BossExtraHeight, Config.Pattern, moveSpeed)
         elseif State.RoofAvoidJumpNeeded then
@@ -2010,7 +2097,7 @@ local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.35, 0)
 FloatBtn.BackgroundColor3 = Color3.fromRGB(20, 125, 175)
-FloatBtn.Text = "✈️\nV16.4"
+FloatBtn.Text = "✈️\nV16.6"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -2032,7 +2119,7 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 34)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 29, 40)
-TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V16.4 | SALIDA RÁPIDA SIN DOBLE SALTO"
+TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V16.6 | DIAGONAL DOBLE + PERPENDICULAR DOBLE"
 TitleBar.TextColor3 = Color3.fromRGB(0, 235, 255)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
@@ -2095,7 +2182,7 @@ ConfigPage.Size = UDim2.new(1, 0, 1, -74)
 ConfigPage.Position = UDim2.new(0, 0, 0, 74)
 ConfigPage.BackgroundTransparency = 1
 ConfigPage.BorderSizePixel = 0
-ConfigPage.CanvasSize = UDim2.new(0, 0, 0, 1660)
+ConfigPage.CanvasSize = UDim2.new(0, 0, 0, 1760)
 ConfigPage.ScrollBarThickness = 5
 ConfigPage.Visible = false
 ConfigPage.Parent = MainFrame
@@ -2255,6 +2342,7 @@ StartBtn.MouseButton1Click:Connect(function()
         State.AirStartTime = tick()
         State.LastJumpPulse = 0
         State.GroundedConfirmedSince = nil
+        State.DiagBlockedUntil = 0
         clearDodgeLatch()
         buildPatternWaypoints(State.AnchorOrigin)
         Config.Active = true
@@ -2475,12 +2563,12 @@ RadarToggleBtn.MouseButton1Click:Connect(function()
 end)
 
 local MissileModesList = {
-    { Id = "Normal3D",    Label = "🚀 MODO ESQUIVA MISIL: 1. NORMAL 3D (LADO + ARRIBA)",          Color = Color3.fromRGB(115, 65, 185) },
-    { Id = "DiagUp",      Label = "🚀 MODO ESQUIVA MISIL: 2. DIAGONAL ARRIBA (180° ADELANTE)",   Color = Color3.fromRGB(0, 135, 195) },
-    { Id = "RocketUp",    Label = "🚀 MODO ESQUIVA MISIL: 3. COHETE ARRIBA (HASTA RUBBER)",       Color = Color3.fromRGB(205, 95, 25) },
-    { Id = "SpikeToSafe", Label = "🚀 MODO ESQUIVA MISIL: 4. SUBIR FUERTE + PUNTO SEGURO",       Color = Color3.fromRGB(25, 150, 110) }
+    { Id = "DiagDouble",    Label = "🚀 MODO ESQUIVA MISIL: 1. DIAGONAL DOBLE 3D (EN CAJA)",      Color = Color3.fromRGB(0, 135, 195) },
+    { Id = "PerpDouble",    Label = "🚀 MODO ESQUIVA MISIL: 2. PERPENDICULAR DOBLE 3D (EN CAJA)",  Color = Color3.fromRGB(115, 65, 185) },
+    { Id = "ComboPerpDiag", Label = "🚀 MODO ESQUIVA MISIL: 3. COMBO (PERPENDICULAR + DIAGONAL)",   Color = Color3.fromRGB(25, 150, 110) },
+    { Id = "DiagUp",        Label = "🚀 MODO ESQUIVA MISIL: 4. DIAGONAL CORTA CLÁSICA 180°",       Color = Color3.fromRGB(205, 95, 25) }
 }
-local curMissileModeIdx = 2
+local curMissileModeIdx = 1
 
 local MissileDodgeModeBtn = Instance.new("TextButton")
 MissileDodgeModeBtn.Size = UDim2.new(1, -24, 0, 38)
@@ -2502,28 +2590,28 @@ MissileDodgeModeBtn.MouseButton1Click:Connect(function()
     clearDodgeLatch()
 end)
 
-createStepper(RadarPage, 94, "⬆️ ALTURA EXTRA AL DETECTAR JEFES",
-    function() return string.format("Actual: +%d studs extra en el aire", Config.BossExtraHeight) end,
-    function() Config.BossExtraHeight = math.max(0, Config.BossExtraHeight - 2) end,
-    function() Config.BossExtraHeight = math.min(25, Config.BossExtraHeight + 2) end,
+createStepper(RadarPage, 94, "⏳ DURACIÓN TOTAL DE ESQUIVA DOBLE (SEG)",
+    function() return string.format("Actual: %.2fs (%.2fs tramo 1 + %.2fs tramo 2)", Config.DiagDuration, Config.DiagDuration * 0.5, Config.DiagDuration * 0.5) end,
+    function() Config.DiagDuration = math.max(0.30, Config.DiagDuration - 0.05) end,
+    function() Config.DiagDuration = math.min(2.00, Config.DiagDuration + 0.05) end,
     false
 )
 
-createStepper(RadarPage, 148, "🧿 RADIO MÁX. ESCAPE DESDE INICIO (OLEADA)",
-    function() return string.format("Actual: %d studs máx. desde el punto inicial", Config.MaxDodgeRadiusFromAnchor) end,
-    function() Config.MaxDodgeRadiusFromAnchor = math.max(20, Config.MaxDodgeRadiusFromAnchor - 5) end,
-    function() Config.MaxDodgeRadiusFromAnchor = math.min(220, Config.MaxDodgeRadiusFromAnchor + 5) end,
+createStepper(RadarPage, 148, "📦 TAMAÑO CAJA DE ESQUIVA (MEDIO LADO)",
+    function() return string.format("Actual: ±%d studs desde punto inicial (X y Z)", Config.DodgeBoxHalfSize) end,
+    function() Config.DodgeBoxHalfSize = math.max(40, Config.DodgeBoxHalfSize - 5) end,
+    function() Config.DodgeBoxHalfSize = math.min(180, Config.DodgeBoxHalfSize + 5) end,
     false
 )
 
 createStepper(RadarPage, 202, "🏔️ TECHO MÁX. ALTURA EN ESQUIVA (Y)",
-    function() return string.format("Actual: Máx Y=%d en esquiva diagonal", Config.MaxDodgeHeightY) end,
+    function() return string.format("Actual: Máx Y=%d en esquiva 3D", Config.MaxDodgeHeightY) end,
     function() Config.MaxDodgeHeightY = math.max(110, Config.MaxDodgeHeightY - 5) end,
     function() Config.MaxDodgeHeightY = math.min(240, Config.MaxDodgeHeightY + 5) end,
     false
 )
 
-createStepper(RadarPage, 256, "⚡ VELOCIDAD RÁFAGA EVASIVA (ANTI-RUBBERBAND)",
+createStepper(RadarPage, 256, "⚡ VELOCIDAD RÁFAGA EVASIVA (STUDS/S)",
     function() return string.format("Actual: %d studs/s al detectar proyectil", Config.DodgeBurstSpeed) end,
     function() Config.DodgeBurstSpeed = math.max(35, Config.DodgeBurstSpeed - 4) end,
     function() Config.DodgeBurstSpeed = math.min(120, Config.DodgeBurstSpeed + 4) end,
@@ -2564,10 +2652,10 @@ createStepper(RadarPage, 472, "↗️ DESPLAZAMIENTO AL ESQUIVAR (LADO / ARRIBA)
     false
 )
 
-createStepper(RadarPage, 526, "⏱️ DURACIÓN MÍNIMA DE ESQUIVA (SEGUNDOS)",
-    function() return string.format("Actual: Mantiene hasta rubberband (base %.1fs)", Config.DodgeHoldSeconds) end,
-    function() Config.DodgeHoldSeconds = math.max(0.6, Config.DodgeHoldSeconds - 0.2) end,
-    function() Config.DodgeHoldSeconds = math.min(5.0, Config.DodgeHoldSeconds + 0.2) end,
+createStepper(RadarPage, 526, "⬆️ ALTURA EXTRA AL DETECTAR JEFES",
+    function() return string.format("Actual: +%d studs extra en el aire", Config.BossExtraHeight) end,
+    function() Config.BossExtraHeight = math.max(0, Config.BossExtraHeight - 2) end,
+    function() Config.BossExtraHeight = math.min(25, Config.BossExtraHeight + 2) end,
     false
 )
 
@@ -2834,42 +2922,49 @@ MissileDodgeToggleBtn.MouseButton1Click:Connect(function()
     end
 end)
 
-createStepper(ConfigPage, 1068, "🧿 RADIO MÁX. ESCAPE DESDE INICIO (OLEADA)",
-    function() return string.format("Actual: %d studs máx. desde el punto inicial", Config.MaxDodgeRadiusFromAnchor) end,
-    function() Config.MaxDodgeRadiusFromAnchor = math.max(20, Config.MaxDodgeRadiusFromAnchor - 5) end,
-    function() Config.MaxDodgeRadiusFromAnchor = math.min(220, Config.MaxDodgeRadiusFromAnchor + 5) end,
+createStepper(ConfigPage, 1068, "⏳ DURACIÓN TOTAL DE ESQUIVA DOBLE (SEG)",
+    function() return string.format("Actual: %.2fs (%.2fs tramo 1 + %.2fs tramo 2)", Config.DiagDuration, Config.DiagDuration * 0.5, Config.DiagDuration * 0.5) end,
+    function() Config.DiagDuration = math.max(0.30, Config.DiagDuration - 0.05) end,
+    function() Config.DiagDuration = math.min(2.00, Config.DiagDuration + 0.05) end,
     false
 )
 
-createStepper(ConfigPage, 1122, "🏔️ TECHO MÁX. ALTURA EN ESQUIVA (Y)",
-    function() return string.format("Actual: Máx Y=%d en esquiva diagonal", Config.MaxDodgeHeightY) end,
+createStepper(ConfigPage, 1122, "📦 TAMAÑO CAJA DE ESQUIVA (MEDIO LADO)",
+    function() return string.format("Actual: ±%d studs desde punto inicial (X y Z)", Config.DodgeBoxHalfSize) end,
+    function() Config.DodgeBoxHalfSize = math.max(40, Config.DodgeBoxHalfSize - 5) end,
+    function() Config.DodgeBoxHalfSize = math.min(180, Config.DodgeBoxHalfSize + 5) end,
+    false
+)
+
+createStepper(ConfigPage, 1176, "🏔️ TECHO MÁX. ALTURA EN ESQUIVA (Y)",
+    function() return string.format("Actual: Máx Y=%d en esquiva 3D", Config.MaxDodgeHeightY) end,
     function() Config.MaxDodgeHeightY = math.max(110, Config.MaxDodgeHeightY - 5) end,
     function() Config.MaxDodgeHeightY = math.min(240, Config.MaxDodgeHeightY + 5) end,
     false
 )
 
-createStepper(ConfigPage, 1176, "🚨 DISTANCIA DE ESQUIVA (MISIL / SPIT)",
+createStepper(ConfigPage, 1230, "🚨 DISTANCIA DE ESQUIVA (MISIL / SPIT)",
     function() return string.format("Actual: Misil <%d studs | Spit <%d studs", Config.DodgeTriggerDist, math.floor(Config.DodgeTriggerDist * 0.75)) end,
     function() Config.DodgeTriggerDist = math.max(15, Config.DodgeTriggerDist - 2) end,
     function() Config.DodgeTriggerDist = math.min(90, Config.DodgeTriggerDist + 2) end,
     false
 )
 
-createStepper(ConfigPage, 1230, "⚡ VELOCIDAD RÁFAGA EVASIVA (STUDS/S)",
+createStepper(ConfigPage, 1284, "⚡ VELOCIDAD RÁFAGA EVASIVA (STUDS/S)",
     function() return string.format("Actual: %d studs/s al detectar proyectil", Config.DodgeBurstSpeed) end,
     function() Config.DodgeBurstSpeed = math.max(35, Config.DodgeBurstSpeed - 4) end,
     function() Config.DodgeBurstSpeed = math.min(120, Config.DodgeBurstSpeed + 4) end,
     false
 )
 
-createStepper(ConfigPage, 1284, "📡 RADIO VIGILANCIA ALREDEDOR (STUDS)",
+createStepper(ConfigPage, 1338, "📡 RADIO VIGILANCIA ALREDEDOR (STUDS)",
     function() return string.format("Actual: %d studs alrededor de tu personaje", Config.RadarHorizRadius) end,
     function() Config.RadarHorizRadius = math.max(20, Config.RadarHorizRadius - 4) end,
     function() Config.RadarHorizRadius = math.min(140, Config.RadarHorizRadius + 4) end,
     false
 )
 
-createStepper(ConfigPage, 1338, "↗️ DESPLAZAMIENTO AL ESQUIVAR (LADO / ARRIBA)",
+createStepper(ConfigPage, 1392, "↗️ DESPLAZAMIENTO AL ESQUIVAR (LADO / ARRIBA)",
     function() return string.format("Actual: %d studs lateral / +%d studs arriba", Config.DodgeSideStuds, Config.DodgeUpStuds) end,
     function()
         Config.DodgeSideStuds = math.max(10, Config.DodgeSideStuds - 2)
@@ -2882,7 +2977,7 @@ createStepper(ConfigPage, 1338, "↗️ DESPLAZAMIENTO AL ESQUIVAR (LADO / ARRIB
     false
 )
 
-createStepper(ConfigPage, 1392, "⬆️ ALTURA EXTRA AL DETECTAR JEFES",
+createStepper(ConfigPage, 1446, "⬆️ ALTURA EXTRA AL DETECTAR JEFES",
     function() return string.format("Actual: +%d studs extra en el aire", Config.BossExtraHeight) end,
     function() Config.BossExtraHeight = math.max(0, Config.BossExtraHeight - 2) end,
     function() Config.BossExtraHeight = math.min(25, Config.BossExtraHeight + 2) end,
