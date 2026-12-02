@@ -1,5 +1,5 @@
 -- ==============================================================================
--- PILOTO AÉREO PARABÓLICO V16.0 (RESCATE AUTOMÁTICO + RADAR ZOMBI 40M + DIAGONAL)
+-- PILOTO AÉREO PARABÓLICO V16.1 (EVASIÓN TYRANT + BÚSQUEDA 40M EN TECHO)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -20,7 +20,7 @@ task.wait(0.05)
 _G.PilotV14_Running = true
 
 -- ==============================================================================
--- LÍNEA GUÍA VISUAL EN CURRENTCAMERA (100% AISLADA DE FÍSICAS Y COLISIONES)
+-- LÍNEA GUÍA VISUAL EN CURRENTCAMERA (AISLADA DE FÍSICAS Y COLISIONES)
 -- ==============================================================================
 local originGuidePart = Instance.new("Part")
 originGuidePart.Name = "OriginGuideLine_V16"
@@ -100,8 +100,8 @@ local Config = {
     ForwardStuds = 34,
     PatternRadius = 35,
     VerticalDipStuds = 2.0,
-    InitialExitSpeed = 44.0,        -- Salida rápida desde el punto inicial
-    FlySpeed = 30.0,                -- Velocidad normalizada en el círculo
+    InitialExitSpeed = 44.0,
+    FlySpeed = 30.0,
     ReturnSpeed = 30.0,
 
     -- Física Parabólica
@@ -124,18 +124,19 @@ local Config = {
     ClimbToRoofTimeout = 10.0,
     FallRescueDropStuds = 40.0,
 
-    -- Radar Zombis ligero (solo 40 studs alrededor del punto inicial)
+    -- Radar Zombis y Tyrant (40 studs alrededor del punto inicial, con margen de borde)
     AvoidAnchorZombies = true,
     AnchorZombieRadius = 40.0,
+    RoofEdgeMargin = 5.0,
 
-    -- Radar Directo de Proyectiles (~30% menos distancia de activación)
+    -- Radar Directo de Proyectiles
     AutoDodgeObjects = true,
     DodgeMissilesEnabled = true,
     MissileDodgeMode = "DiagUp",    -- "Normal3D", "DiagUp", "RocketUp", "SpikeToSafe"
     BossExtraHeight = 10,
-    RadarHorizRadius = 66,          -- Reducido ~30% desde 95
-    RadarDownDepth = 80,            -- Reducido ~30% desde 110
-    DodgeTriggerDist = 40,          -- Reducido ~30% desde 58
+    RadarHorizRadius = 66,
+    RadarDownDepth = 80,
+    DodgeTriggerDist = 40,
     DodgeBurstSpeed = 78,
     DodgeSideStuds = 34,
     DodgeUpStuds = 18,
@@ -179,7 +180,7 @@ local State = {
     HasBossActive = false,
     ActiveBossLabel = "Ninguno",
 
-    -- Radar Directo (Latch continuo hasta Rubberband)
+    -- Radar Directo
     DodgeOffset = Vector3.zero,
     DodgeUntil = 0,
     DodgeLatched = false,
@@ -192,6 +193,7 @@ local State = {
     TrackedHazardCount = 0,
     DetectedBelowCount = 0,
     AnchorZombiesNear = 0,
+    TyrantNearAnchor = false,
 
     -- Reloj Noche Larga & Poder 5
     DetectedHudTime = "Buscando...",
@@ -227,7 +229,25 @@ local function getApartmentBoxes()
     return boxes
 end
 
--- Calcula punto fuera de la caja (para no chocar por debajo al subir) y punto de aterrizaje en el borde
+local function findRoofBoxContaining(pos)
+    if State.RoofPart and State.RoofPart.Parent then
+        local rel = State.RoofPart.CFrame:PointToObjectSpace(pos)
+        if math.abs(rel.X) <= (State.RoofPart.Size.X * 0.5 + 4.0)
+            and math.abs(rel.Z) <= (State.RoofPart.Size.Z * 0.5 + 4.0) then
+            return State.RoofPart
+        end
+    end
+    for _, box in ipairs(getApartmentBoxes()) do
+        local rel = box.CFrame:PointToObjectSpace(pos)
+        if math.abs(rel.X) <= (box.Size.X * 0.5 + 4.0)
+            and math.abs(rel.Z) <= (box.Size.Z * 0.5 + 4.0) then
+            State.RoofPart = box
+            return box
+        end
+    end
+    return State.RoofPart
+end
+
 local function computeBoxClimbPoints(fromPos, preferredTargetPos)
     local boxes = getApartmentBoxes()
     local bestBox = nil
@@ -265,11 +285,10 @@ local function computeBoxClimbPoints(fromPos, preferredTargetPos)
     local isBelowRoof = (fromPos.Y < (roofTopY - 2.0))
     local isInsideXZ = (math.abs(relFrom.X) < (halfX + 2.5)) and (math.abs(relFrom.Z) < (halfZ + 2.5))
 
-    -- Calcular cara más cercana para salir por fuera de la caja
     local outX, outZ = relFrom.X, relFrom.Z
     local edgeX, edgeZ = math.clamp(relFrom.X, -halfX, halfX), math.clamp(relFrom.Z, -halfZ, halfZ)
     local marginOut = 8.0
-    local marginIn = 4.5
+    local marginIn = Config.RoofEdgeMargin
 
     local distToPosX = math.abs(halfX - relFrom.X)
     local distToNegX = math.abs(-halfX - relFrom.X)
@@ -367,23 +386,26 @@ if Config.ShowApartmentBoxDefault then
 end
 
 -- ==============================================================================
--- 2. RADAR LIGERO DE ZOMBIS (SOLO 40 STUDS ALREDEDOR DE ANCHORORIGIN)
+-- 2. RADAR DE ZOMBIS Y TYRANT (HASTA 40 STUDS EN TECHO CON MARGEN DE ABISMO)
 -- ==============================================================================
 
 local function getSafeAnchorTargetAndSteer(myPos, anchorPos)
     if not Config.AvoidAnchorZombies or not anchorPos then
         State.AnchorZombiesNear = 0
+        State.TyrantNearAnchor = false
         return anchorPos, Vector3.zero
     end
 
     local charsFolder = workspace:FindFirstChild("Characters")
     if not charsFolder then
         State.AnchorZombiesNear = 0
+        State.TyrantNearAnchor = false
         return anchorPos, Vector3.zero
     end
 
-    local nearbyZombies = {}
+    local threats = {}
     local repelVec = Vector3.zero
+    local tyrantPresent = false
 
     for _, model in ipairs(charsFolder:GetChildren()) do
         if model:IsA("Model") and model ~= lp.Character then
@@ -393,15 +415,25 @@ local function getSafeAnchorTargetAndSteer(myPos, anchorPos)
                 local zRoot = model:FindFirstChild("HumanoidRootPart")
                 if hum and hum.Health > 0 and zRoot and model:GetAttribute("Dead") ~= true then
                     local zPos = zRoot.Position
-                    -- Solo evalúa zombis dentro de 40 studs alrededor del punto inicial
                     local distFromAnchor = (Vector3.new(zPos.X, 0, zPos.Z) - Vector3.new(anchorPos.X, 0, anchorPos.Z)).Magnitude
-                    if distFromAnchor <= Config.AnchorZombieRadius and math.abs(zPos.Y - anchorPos.Y) <= 18 then
-                        table.insert(nearbyZombies, zPos)
+                    if distFromAnchor <= Config.AnchorZombieRadius and math.abs(zPos.Y - anchorPos.Y) <= 22 then
+                        local isTyrant = model.Name:lower():find("tyrant", 1, true) ~= nil
+                        if isTyrant then
+                            tyrantPresent = true
+                        end
+                        local safeClearance = isTyrant and 28.0 or 14.0
+                        local weight = isTyrant and 2.5 or 1.0
+                        table.insert(threats, {
+                            pos = zPos,
+                            clearance = safeClearance,
+                            weight = weight,
+                            isTyrant = isTyrant
+                        })
 
                         local diffFromMe = Vector3.new(myPos.X - zPos.X, 0, myPos.Z - zPos.Z)
                         local dMe = diffFromMe.Magnitude
-                        if dMe > 0.1 and dMe < 14.0 then
-                            repelVec = repelVec + (diffFromMe.Unit * ((14.0 - dMe) / 14.0))
+                        if dMe > 0.1 and dMe < safeClearance then
+                            repelVec = repelVec + (diffFromMe.Unit * (((safeClearance - dMe) / safeClearance) * weight))
                         end
                     end
                 end
@@ -409,49 +441,82 @@ local function getSafeAnchorTargetAndSteer(myPos, anchorPos)
         end
     end
 
-    State.AnchorZombiesNear = #nearbyZombies
+    State.AnchorZombiesNear = #threats
+    State.TyrantNearAnchor = tyrantPresent
 
-    if #nearbyZombies == 0 then
+    -- Si no hay amenazas cerca del punto fijo original, volver exactamente a AnchorOrigin
+    if #threats == 0 then
         return anchorPos, Vector3.zero
     end
 
-    -- Si hay zombis cerca del punto inicial, desplaza el punto de aterrizaje hasta 14 studs dentro del mismo techo
+    -- Comprobar si el punto fijo original (AnchorOrigin) ya está despejado
+    local anchorClear = true
+    for _, t in ipairs(threats) do
+        local d = (Vector3.new(anchorPos.X, 0, anchorPos.Z) - Vector3.new(t.pos.X, 0, t.pos.Z)).Magnitude
+        if d < t.clearance then
+            anchorClear = false
+            break
+        end
+    end
+    if anchorClear then
+        return anchorPos, (repelVec.Magnitude > 0.05) and (repelVec.Unit * 18.0) or Vector3.zero
+    end
+
+    -- Buscar punto alternativo dentro del mismo techo hasta 40 studs, manteniendo margen del borde del abismo
+    local roofBox = findRoofBoxContaining(anchorPos)
     local safePoint = anchorPos
-    local bestMinZDist = 0
-    local candidateOffsets = {
-        Vector3.zero,
-        Vector3.new(12, 0, 0), Vector3.new(-12, 0, 0),
-        Vector3.new(0, 0, 12), Vector3.new(0, 0, -12),
-        Vector3.new(10, 0, 10), Vector3.new(-10, 0, 10),
-        Vector3.new(10, 0, -10), Vector3.new(-10, 0, -10)
+    local bestScore = -math.huge
+
+    local radii = {12, 24, 34, 40}
+    local dirs8 = {
+        Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0),
+        Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
+        Vector3.new(0.707, 0, 0.707), Vector3.new(-0.707, 0, 0.707),
+        Vector3.new(0.707, 0, -0.707), Vector3.new(-0.707, 0, -0.707)
     }
 
-    for _, off in ipairs(candidateOffsets) do
-        local cand = anchorPos + off
-        local validOnRoof = true
-        if State.RoofPart then
-            local rel = State.RoofPart.CFrame:PointToObjectSpace(cand)
-            local hx = (State.RoofPart.Size.X * 0.5) - 3.0
-            local hz = (State.RoofPart.Size.Z * 0.5) - 3.0
+    local candidates = {anchorPos}
+    for _, rad in ipairs(radii) do
+        if rad <= Config.AnchorZombieRadius then
+            for _, dir in ipairs(dirs8) do
+                table.insert(candidates, anchorPos + (dir * rad))
+            end
+        end
+    end
+
+    for _, cand in ipairs(candidates) do
+        local insideRoofSafe = true
+        if roofBox then
+            local rel = roofBox.CFrame:PointToObjectSpace(cand)
+            local hx = (roofBox.Size.X * 0.5) - Config.RoofEdgeMargin
+            local hz = (roofBox.Size.Z * 0.5) - Config.RoofEdgeMargin
             if math.abs(rel.X) > hx or math.abs(rel.Z) > hz then
-                validOnRoof = false
+                insideRoofSafe = false
             end
         end
 
-        if validOnRoof then
-            local minZ = math.huge
-            for _, zp in ipairs(nearbyZombies) do
-                local d = (Vector3.new(cand.X, 0, cand.Z) - Vector3.new(zp.X, 0, zp.Z)).Magnitude
-                if d < minZ then minZ = d end
+        if insideRoofSafe then
+            local minWeightedDist = math.huge
+            for _, t in ipairs(threats) do
+                local d = (Vector3.new(cand.X, 0, cand.Z) - Vector3.new(t.pos.X, 0, t.pos.Z)).Magnitude
+                local marginRatio = d / t.clearance
+                if marginRatio < minWeightedDist then
+                    minWeightedDist = marginRatio
+                end
             end
-            if minZ > bestMinZDist then
-                bestMinZDist = minZ
+
+            -- Penalizar ligeramente la distancia al ancla para preferir el punto seguro más cercano al origen
+            local distToAnchor = (Vector3.new(cand.X, 0, cand.Z) - Vector3.new(anchorPos.X, 0, anchorPos.Z)).Magnitude
+            local score = (minWeightedDist * 100.0) - (distToAnchor * 0.35)
+            if score > bestScore then
+                bestScore = score
                 safePoint = cand
             end
         end
     end
 
-    local steer = (repelVec.Magnitude > 0.05) and (repelVec.Unit * 16.0) or Vector3.zero
+    local steerSpeed = tyrantPresent and 24.0 or 18.0
+    local steer = (repelVec.Magnitude > 0.05) and (repelVec.Unit * steerSpeed) or Vector3.zero
     return safePoint, steer
 end
 
@@ -1232,7 +1297,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 6. FÍSICA PARABÓLICA V16.0 (SALIDA RÁPIDA + DIAGONAL CONTINUA + RESCATE >40M)
+-- 6. FÍSICA PARABÓLICA V16.1
 -- ==============================================================================
 
 local function resetPhysicsCompletely()
@@ -1359,7 +1424,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
         local clearAltitudeY = roofEdgeDest.Y + 12.0
         local prefix = State.IsFallRescue and "🆘 RESCATE" or "⬆️ SUBIDA"
 
-        -- Paso 0: Si está debajo de la caja, caminar/salir por fuera primero para no chocarse
         if State.Phase == "ClimbToRoof_Exit" then
             local outPt = State.ClimbOutsidePoint or roofEdgeDest
             local toOutXZ = Vector3.new(outPt.X - root.Position.X, 0, outPt.Z - root.Position.Z)
@@ -1576,11 +1640,12 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
 
     if State.Phase == "ReturningToStart" then
         clearDodgeLatch()
-        -- Radar ligero de zombis (solo 40 studs alrededor de anchor) para rodearlos al caminar
+        -- Intenta volver al punto fijo original; si hay Tyrant o zombis cerca, amplía hasta 40 studs dentro del techo
         local safeAnchor, zombieSteer = getSafeAnchorTargetAndSteer(myPos, anchor)
         local toAnchorXZ = Vector3.new(safeAnchor.X - root.Position.X, 0, safeAnchor.Z - root.Position.Z)
         local distToAnchor = toAnchorXZ.Magnitude
-        State.StatusText = string.format("🚶 Volviendo al inicio (%.1fm) | Zombis(40m): %d", distToAnchor, State.AnchorZombiesNear)
+        local dangerTag = State.TyrantNearAnchor and "⚠️TYRANT!" or string.format("Zombis:%d", State.AnchorZombiesNear)
+        State.StatusText = string.format("🚶 Volviendo a punto seguro (%.1fm) | %s", distToAnchor, dangerTag)
 
         if distToAnchor <= 2.4 or (now - State.AirStartTime) >= 1.8 then
             root.AssemblyLinearVelocity = Vector3.new(0, math.clamp(root.AssemblyLinearVelocity.Y, -25, 5), 0)
@@ -1589,8 +1654,9 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             return
         end
 
-        local walkDir = (toAnchorXZ.Unit * 24.0) + zombieSteer
-        local walkVel = (walkDir.Magnitude > 0.1) and (walkDir.Unit * 24.0) or Vector3.zero
+        local walkSpeed = State.TyrantNearAnchor and 28.0 or 24.0
+        local walkDir = (toAnchorXZ.Unit * walkSpeed) + zombieSteer
+        local walkVel = (walkDir.Magnitude > 0.1) and (walkDir.Unit * walkSpeed) or Vector3.zero
         root.AssemblyLinearVelocity = Vector3.new(walkVel.X, math.clamp(root.AssemblyLinearVelocity.Y, -35, 25), walkVel.Z)
         hum:Move(walkVel.Unit, false)
         if walkVel.Magnitude > 1.0 then
@@ -1623,7 +1689,8 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
                 return
             else
                 State.SpikeReachedApex = true
-                local safeTarget = anchor + Vector3.new(0, 3.5, 0)
+                local safeAnchor = getSafeAnchorTargetAndSteer(myPos, anchor)
+                local safeTarget = safeAnchor + Vector3.new(0, 3.5, 0)
                 local toSafe = safeTarget - root.Position
                 local distSafe = toSafe.Magnitude
                 State.StatusText = string.format("🛡️ BAJANDO RÁPIDO A PUNTO SEGURO (%.0fm) [RUBBER]", distSafe)
@@ -1641,7 +1708,6 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
             end
 
         elseif dMode == "DiagUp" then
-            -- Mantiene avance en diagonal hacia arriba sin detenerse ni caer hasta el rubberband
             State.StatusText = string.format("↗️ DIAGONAL CONTINUA 180° %s (%s) -> RUBBER!", Config.Direction, State.LastThreatName)
             local clampedDir = clampHorizToForward180(State.DodgeOffset, fwdDir)
             local hVel = clampedDir * burstSpd
@@ -1703,7 +1769,8 @@ _G.PilotV14_HeartConn = RunService.Heartbeat:Connect(function()
 
     if State.Phase == "ReturningToRoof" then
         local safeAnchor = getSafeAnchorTargetAndSteer(myPos, anchor)
-        State.StatusText = string.format("🔙 Volviendo al techo | Zombis(40m): %d", State.AnchorZombiesNear)
+        local dangerTag = State.TyrantNearAnchor and "⚠️TYRANT!" or string.format("Zombis:%d", State.AnchorZombiesNear)
+        State.StatusText = string.format("🔙 Volviendo al techo | %s", dangerTag)
         targetWp = safeAnchor + Vector3.new(0, 1.5, 0)
         moveSpeed = Config.ReturnSpeed
 
@@ -1830,7 +1897,7 @@ local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.35, 0)
 FloatBtn.BackgroundColor3 = Color3.fromRGB(20, 125, 175)
-FloatBtn.Text = "✈️\nV16.0"
+FloatBtn.Text = "✈️\nV16.1"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -1852,7 +1919,7 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 34)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 29, 40)
-TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V16.0 | RESCATE >40M + ZOMBIS 40M + DIAGONAL"
+TitleBar.Text = "  ✈️ PILOTO PARABÓLICO V16.1 | EVASIÓN TYRANT + ZOMBIS 40M"
 TitleBar.TextColor3 = Color3.fromRGB(0, 235, 255)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
@@ -2299,7 +2366,7 @@ local MissileModesList = {
     { Id = "RocketUp",    Label = "🚀 MODO ESQUIVA MISIL: 3. COHETE ARRIBA (HASTA RUBBER)",       Color = Color3.fromRGB(205, 95, 25) },
     { Id = "SpikeToSafe", Label = "🚀 MODO ESQUIVA MISIL: 4. SUBIR FUERTE + PUNTO SEGURO",       Color = Color3.fromRGB(25, 150, 110) }
 }
-local curMissileModeIdx = 2 -- Modo 2 (DiagUp) por defecto
+local curMissileModeIdx = 2
 
 local MissileDodgeModeBtn = Instance.new("TextButton")
 MissileDodgeModeBtn.Size = UDim2.new(1, -24, 0, 38)
@@ -2431,7 +2498,7 @@ local ZombieAvoidBtn = Instance.new("TextButton")
 ZombieAvoidBtn.Size = UDim2.new(1, -24, 0, 36)
 ZombieAvoidBtn.Position = UDim2.new(0, 10, 0, 92)
 ZombieAvoidBtn.BackgroundColor3 = Color3.fromRGB(30, 150, 95)
-ZombieAvoidBtn.Text = "🧟 EVITAR ZOMBIS EN PUNTO INICIAL (RADIO 40 STUDS): ON"
+ZombieAvoidBtn.Text = "🧟 EVITAR ZOMBIS / TYRANT EN TECHO (40 STUDS): ON"
 ZombieAvoidBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 ZombieAvoidBtn.TextSize = 9
 ZombieAvoidBtn.Font = Enum.Font.GothamBold
@@ -2441,7 +2508,7 @@ Instance.new("UICorner", ZombieAvoidBtn).CornerRadius = UDim.new(0, 8)
 ZombieAvoidBtn.MouseButton1Click:Connect(function()
     Config.AvoidAnchorZombies = not Config.AvoidAnchorZombies
     ZombieAvoidBtn.BackgroundColor3 = Config.AvoidAnchorZombies and Color3.fromRGB(30, 150, 95) or Color3.fromRGB(65, 70, 85)
-    ZombieAvoidBtn.Text = Config.AvoidAnchorZombies and "🧟 EVITAR ZOMBIS EN PUNTO INICIAL (RADIO 40 STUDS): ON" or "🧟 EVITAR ZOMBIS EN PUNTO INICIAL (RADIO 40 STUDS): OFF"
+    ZombieAvoidBtn.Text = Config.AvoidAnchorZombies and "🧟 EVITAR ZOMBIS / TYRANT EN TECHO (40 STUDS): ON" or "🧟 EVITAR ZOMBIS / TYRANT EN TECHO: OFF"
 end)
 
 local Weapon2ModeBtn = Instance.new("TextButton")
