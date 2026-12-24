@@ -33,6 +33,7 @@ local TouchConnections = {}
 local HitboxParts = {}
 local HitDebounce = {}
 local Stats = { Hits = 0, DamageConfirmed = 0, LastHit = "Sin choques todavía" }
+local LogLines = {}
 
 -- 1. VENTANA PRINCIPAL
 local Window = Fluent:CreateWindow({
@@ -60,6 +61,11 @@ local LogParagraph = Tab:AddParagraph({
 local function updateLog()
     LogParagraph:SetDesc(string.format("Choques: %d | Daño confirmado: %d\n%s",
         Stats.Hits, Stats.DamageConfirmed, Stats.LastHit))
+end
+
+local function addLogLine(line)
+    table.insert(LogLines, string.format("[%s] %s", os.date("%H:%M:%S"), line))
+    print("[PARACHOQUES] " .. line)
 end
 
 -- FUNCIÓN PARA OBTENER ARMAS DE MOCHILA O MANO
@@ -116,7 +122,7 @@ local function applyImpactToZombie(model)
             end
             Stats.LastHit = string.format("💥 ¡Choqué %s por el %s a %.1f studs! Vida: %.0f",
                 model.Name, side, dist, hpBefore)
-            print("[PARACHOQUES] " .. Stats.LastHit)
+            addLogLine(Stats.LastHit)
             updateLog()
             task.delay(0.35, function()
                 if hum and hum.Parent then
@@ -128,7 +134,7 @@ local function applyImpactToZombie(model)
                         Stats.LastHit = string.format("❌ Sin daño en %s (vida sigue en %.0f): el servidor lo rechazó o no llegó",
                             model.Name, hum.Health)
                     end
-                    print("[PARACHOQUES] " .. Stats.LastHit)
+                    addLogLine(Stats.LastHit)
                     updateLog()
                 end
             end)
@@ -285,11 +291,33 @@ Tab:AddToggle("ShowHitboxToggle", {
 })
 
 Tab:AddButton({
+    Title = "📋 Copiar Datos del Registro",
+    Description = "Copia todo el registro al portapapeles para pasárselo a Vale",
+    Callback = function()
+        local report = string.format(
+            "PARACHOQUES LETAL - REGISTRO\nChoques: %d | Daño confirmado: %d\nAlcance hitbox: %.1f studs | Fuerza aplastamiento: %d\n----------------------------------------\n%s",
+            Stats.Hits, Stats.DamageConfirmed, Config.HitboxExpansion, Config.SmashForce,
+            #LogLines > 0 and table.concat(LogLines, "\n") or "(sin registros todavía)")
+        local ok = pcall(function()
+            if setclipboard then setclipboard(report)
+            elseif toclipboard then toclipboard(report)
+            else error("sin función de portapapeles") end
+        end)
+        Fluent:Notify({
+            Title = ok and "📋 Registro copiado" or "⚠️ No se pudo copiar",
+            Content = ok and "Pégaselo a Vale para que lo revise." or "Tu executor no permite copiar al portapapeles.",
+            Duration = 3
+        })
+    end
+})
+
+Tab:AddButton({
     Title = "Reiniciar Contadores",
     Callback = function()
         Stats.Hits = 0
         Stats.DamageConfirmed = 0
         Stats.LastHit = "Sin choques todavía"
+        table.clear(LogLines)
         updateLog()
     end
 })
