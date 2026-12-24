@@ -1,4 +1,12 @@
 -- ==============================================================================
+-- BOT CAMINATA A LA ANTENA
+-- Resumen: este script manda al bot caminando automáticamente desde la base
+-- hasta la antena, sube volando a la parte alta y se sienta en el auto que
+-- está arriba, quedándose ahí.
+-- La ruta está registrada coordenada por coordenada (36 puntos fijos), así
+-- que si cambia la base, la antena o el auto, hay que editar las coordenadas.
+-- Para una próxima versión, la idea es no depender de puntos fijos.
+-- ==============================================================================
 -- BOT RUTA TERRESTRE + ASCENSO EN VUELO Y SUBIDA A AUTO (0% LAG)
 -- ==============================================================================
 
