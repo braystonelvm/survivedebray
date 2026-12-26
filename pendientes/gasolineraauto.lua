@@ -1,10 +1,10 @@
--- GASOLINERA AUTO V21 DETENER (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V22 SIN RUBBER (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 getgenv().GasAutoVersion=(getgenv().GasAutoVersion or 0)+1; local MI_VERSION=getgenv().GasAutoVersion
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V21 DETENER"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V22 SIN RUBBER"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -34,7 +34,7 @@ local function gasolineras()
 end
 local function volarA(destino)
   local r=root(); if not r then return false end
-  local hum=player.Character:FindFirstChildOfClass("Humanoid"); hum.WalkSpeed=30
+  local hum=player.Character:FindFirstChildOfClass("Humanoid"); hum.WalkSpeed=22
   local Pathfinding=game:GetService("PathfindingService")
   for intento=1,8 do
     if getgenv().GasAutoVersion~=MI_VERSION then log("Version antigua detenida"); return false end
