@@ -1,10 +1,10 @@
--- GASOLINERA AUTO V16 SIN LAG (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V17 CIRCULO (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 getgenv().GasAutoVersion=(getgenv().GasAutoVersion or 0)+1; local MI_VERSION=getgenv().GasAutoVersion
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V16 SIN LAG"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V17 CIRCULO"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -80,14 +80,18 @@ local function volarA(destino)
             log("Escape nivel "..nivelEscape.." hecho, ahora en "..tostring(r.Position))
             atascado=true; break
           end
-          -- evitar zombies cercanos
-          for _,m in ipairs(workspace:GetChildren()) do
-            if m:IsA("Model") and m~=player.Character and m:FindFirstChildOfClass("Humanoid") then
-              local hr=m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
-              if hr and (hr.Position-r.Position).Magnitude<18 then
-                log("Zombie cerca ("..m.Name.."), me aparto")
+          -- evitar zombies: solo circulo alrededor
+          local partes=workspace:GetPartBoundsInRadius(r.Position,30)
+          local vistos={}
+          for _,parte in ipairs(partes) do
+            local m=parte:FindFirstAncestorOfClass("Model")
+            if m and m~=player.Character and not vistos[m] and m:FindFirstChildOfClass("Humanoid") then
+              vistos[m]=true
+              local hr=m:FindFirstChild("HumanoidRootPart") or parte
+              if (hr.Position-r.Position).Magnitude<20 then
+                log("Zombie en mi circulo ("..m.Name.."), me aparto")
                 local lejos=(r.Position-hr.Position); lejos=Vector3.new(lejos.X,0,lejos.Z).Unit
-                hum.Jump=true; hum:MoveTo(r.Position+lejos*12); task.wait(0.8); hum:MoveTo(wp.Position)
+                hum.Jump=true; hum:MoveTo(r.Position+lejos*14); task.wait(0.9); hum:MoveTo(wp.Position)
                 break
               end
             end
@@ -117,6 +121,10 @@ local function irYSacar()
     local g=lista[1]; log("Cercana en "..tostring(g.pos).." parte="..(g.parte and g.parte:GetFullName() or "?"))
     volarA(g.pos+Vector3.new(0,0,6))
     task.wait(0.5)
+    if (root().Position-g.pos).Magnitude>12 and (root().Position-g.pos).Magnitude<25 then
+      log("Cerca pero trabado, salto por encima")
+      local rr=root(); for paso=1,20 do rr.CFrame=CFrame.new(rr.Position:Lerp(g.pos+Vector3.new(0,3,6),paso/20)); task.wait(0.05) end
+    end
     local distFinal=(root().Position-g.pos).Magnitude
     if distFinal>12 then log("NO llegue (dist="..math.floor(distFinal).."), no activo el prompt. COPIAR DATOS"); corriendo=false; return end
     log("Prompt Enabled="..tostring(g.prompt.Enabled).." Hold="..g.prompt.HoldDuration)
