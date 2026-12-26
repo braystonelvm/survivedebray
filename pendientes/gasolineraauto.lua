@@ -1,10 +1,10 @@
--- GASOLINERA AUTO V20 LLEGA SI O SI (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V21 DETENER (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 getgenv().GasAutoVersion=(getgenv().GasAutoVersion or 0)+1; local MI_VERSION=getgenv().GasAutoVersion
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V20 LLEGA SI O SI"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V21 DETENER"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -157,6 +157,7 @@ local function irYSacar()
 end
 local function boton(txt,x,y,fn) local b=Instance.new("TextButton"); b.Size=UDim2.new(0,195,0,36); b.Position=UDim2.new(0,x,0,y); b.Text=txt; b.Font=Enum.Font.GothamBold; b.TextColor3=Color3.new(1,1,1); b.BackgroundColor3=Color3.fromRGB(60,60,90); b.Parent=frame; b.MouseButton1Click:Connect(fn) end
 boton("IR Y SACAR GASOLINA",10,312,irYSacar)
+boton("DETENER / REINICIAR",10,356,function() getgenv().GasAutoVersion=getgenv().GasAutoVersion+1; corriendo=false; local h=player.Character and player.Character:FindFirstChildOfClass("Humanoid"); if h then h:MoveTo(root().Position) end; log("Detenido. Dale IR para volver a la gasolina") end)
 boton("COPIAR DATOS",225,312,function() if setclipboard then setclipboard(table.concat(lineas,"\n")); log("Copiado") end end)
 log("Listo. Dale IR Y SACAR GASOLINA")
 inventario("Inicio")
