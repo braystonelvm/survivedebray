@@ -1,9 +1,9 @@
--- GASOLINERA AUTO V2 INSTANT (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V3 CAMINA (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V2 INSTANT"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V3 CAMINA"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -34,13 +34,15 @@ end
 local function volarA(destino)
   local r=root(); if not r then return false end
   local hum=player.Character:FindFirstChildOfClass("Humanoid")
-  local inicio=os.clock()
-  while (r.Position-destino).Magnitude>4 and os.clock()-inicio<40 do
-    local dir=(destino-r.Position); local paso=dir.Unit*math.min(60*0.1,dir.Magnitude)
-    r.CFrame=CFrame.new(r.Position+paso, r.Position+paso+dir)
-    task.wait(0.1)
+  local inicio=os.clock(); local ultimaPos=r.Position; local ultimoAvance=os.clock()
+  while (Vector3.new(r.Position.X,0,r.Position.Z)-Vector3.new(destino.X,0,destino.Z)).Magnitude>4 and os.clock()-inicio<90 do
+    hum:MoveTo(Vector3.new(destino.X,r.Position.Y,destino.Z))
+    if (r.Position-ultimaPos).Magnitude>2 then ultimaPos=r.Position; ultimoAvance=os.clock() end
+    if os.clock()-ultimoAvance>2 then hum.Jump=true; ultimoAvance=os.clock(); log("Atascado, saltando") end
+    task.wait(0.25)
   end
-  log("Llegue, dist al destino="..math.floor((r.Position-destino).Magnitude))
+  hum:MoveTo(r.Position)
+  log("Llegue caminando, dist="..math.floor((r.Position-destino).Magnitude))
   return true
 end
 local corriendo=false
@@ -51,7 +53,7 @@ local function irYSacar()
     local lista=gasolineras(); log("Gasolineras: "..#lista)
     if #lista==0 then corriendo=false; return end
     local g=lista[1]; log("Cercana en "..tostring(g.pos).." parte="..(g.parte and g.parte:GetFullName() or "?"))
-    volarA(g.pos+Vector3.new(0,3,6))
+    volarA(g.pos+Vector3.new(0,0,6))
     task.wait(0.5)
     log("Prompt Enabled="..tostring(g.prompt.Enabled).." Hold="..g.prompt.HoldDuration)
     if fireproximityprompt then
