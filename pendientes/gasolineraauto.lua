@@ -1,10 +1,10 @@
--- GASOLINERA AUTO V13 TREPA ANDAMIO (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V14 SUBE AL ANDAMIO (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 getgenv().GasAutoVersion=(getgenv().GasAutoVersion or 0)+1; local MI_VERSION=getgenv().GasAutoVersion
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V13 TREPA ANDAMIO"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V14 SUBE AL ANDAMIO"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -45,7 +45,9 @@ local function volarA(destino)
       local atascado=false
       for i,wp in ipairs(puntos) do
         if wp.Action==Enum.PathWaypointAction.Jump or wp.Position.Y-r.Position.Y>3 then hum.Jump=true end
-        if wp.Position.Y-r.Position.Y>3.5 then log("Punto alto, trepo al andamio"); for paso=1,12 do r.CFrame=CFrame.new(r.Position+Vector3.new(0,(wp.Position.Y+2.5-r.Position.Y)/3,0)); task.wait(0.05) end end
+        if wp.Position.Y-r.Position.Y>3.5 then log("Punto alto, trepo al andamio"); local meta=wp.Position+Vector3.new(0,3,0)
+          for paso=1,20 do r.CFrame=CFrame.new(r.Position:Lerp(meta,paso/20)); task.wait(0.05) end
+          log("Ya estoy arriba en "..tostring(r.Position)) end
         log("Punto "..i.."/"..#puntos.." en "..tostring(wp.Position).." yo en "..tostring(r.Position)); hum:MoveTo(wp.Position)
         local t=os.clock(); local ultimaPos=r.Position; local ultimoAvance=os.clock()
         while ((Vector3.new(r.Position.X,0,r.Position.Z)-Vector3.new(wp.Position.X,0,wp.Position.Z)).Magnitude>3 or wp.Position.Y-r.Position.Y>4) and os.clock()-t<8 do
