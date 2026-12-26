@@ -1,0 +1,79 @@
+-- GASOLINERA AUTO V1 (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+local Players=game:GetService("Players"); local player=Players.LocalPlayer
+if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
+local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
+local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V1"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
+local lineas={}
+local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
+local function root() local c=player.Character; return c and c:FindFirstChild("HumanoidRootPart") end
+local function inventario(tag)
+  local items={}
+  for _,c in ipairs({player:FindFirstChild("Backpack"),player.Character}) do
+    if c then for _,i in ipairs(c:GetChildren()) do if i:IsA("Tool") then table.insert(items,i.Name) end end end
+  end
+  log(tag.." herramientas: "..(#items>0 and table.concat(items,", ") or "ninguna"))
+end
+local function gasolineras()
+  local lista={}; local tiles=workspace.Map and workspace.Map:FindFirstChild("Tiles")
+  if not tiles then return lista end
+  for _,tile in ipairs(tiles:GetChildren()) do
+    if tile:GetAttribute("TileType")=="Gas Station" or tile.Name=="Gas Station" then
+      for _,d in ipairs(tile:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.ObjectText=="Gas Pump" then
+          local parte=d.Parent:IsA("BasePart") and d.Parent or d.Parent:FindFirstChildWhichIsA("BasePart",true)
+          table.insert(lista,{tile=tile,prompt=d,parte=parte,pos=parte and parte.Position or tile:GetPivot().Position})
+        end
+      end
+    end
+  end
+  local r=root(); if r then table.sort(lista,function(a,b) return (a.pos-r.Position).Magnitude<(b.pos-r.Position).Magnitude end) end
+  return lista
+end
+local function volarA(destino)
+  local r=root(); if not r then return false end
+  local hum=player.Character:FindFirstChildOfClass("Humanoid")
+  local inicio=os.clock()
+  while (r.Position-destino).Magnitude>4 and os.clock()-inicio<40 do
+    local dir=(destino-r.Position); local paso=dir.Unit*math.min(60*0.1,dir.Magnitude)
+    r.CFrame=CFrame.new(r.Position+paso, r.Position+paso+dir)
+    task.wait(0.1)
+  end
+  log("Llegue, dist al destino="..math.floor((r.Position-destino).Magnitude))
+  return true
+end
+local corriendo=false
+local function irYSacar()
+  if corriendo then return end; corriendo=true
+  task.spawn(function()
+    inventario("Antes")
+    local lista=gasolineras(); log("Gasolineras: "..#lista)
+    if #lista==0 then corriendo=false; return end
+    local g=lista[1]; log("Cercana en "..tostring(g.pos).." parte="..(g.parte and g.parte:GetFullName() or "?"))
+    volarA(g.pos+Vector3.new(0,3,6))
+    task.wait(0.5)
+    log("Prompt Enabled="..tostring(g.prompt.Enabled).." Hold="..g.prompt.HoldDuration)
+    if fireproximityprompt then
+      log("Activando prompt (mantener E)...")
+      local ok,err=pcall(function() fireproximityprompt(g.prompt,g.prompt.HoldDuration+0.5) end)
+      log("fireproximityprompt ok="..tostring(ok).." "..tostring(err or ""))
+    else log("ERROR: executor sin fireproximityprompt") end
+    task.wait(2); inventario("Despues")
+    -- buscar gasolina en el suelo cerca
+    local r=root(); local hallados=0
+    for _,d in ipairs(workspace:GetDescendants()) do
+      if (d:IsA("Tool") or d:IsA("Model")) and d.Name:lower():find("gas") and not d:IsDescendantOf(workspace.Map.Tiles) then
+        local p=d:IsA("Model") and d:GetPivot().Position or (d:FindFirstChildWhichIsA("BasePart",true) and d:FindFirstChildWhichIsA("BasePart",true).Position)
+        if p and r and (p-r.Position).Magnitude<60 then hallados=hallados+1; log("Objeto gas cerca: "..d:GetFullName().." pos="..tostring(p)) end
+      end
+    end
+    log("Objetos gas cerca: "..hallados..". COPIAR DATOS y pegaselo a Vale")
+    corriendo=false
+  end)
+end
+local function boton(txt,x,y,fn) local b=Instance.new("TextButton"); b.Size=UDim2.new(0,195,0,36); b.Position=UDim2.new(0,x,0,y); b.Text=txt; b.Font=Enum.Font.GothamBold; b.TextColor3=Color3.new(1,1,1); b.BackgroundColor3=Color3.fromRGB(60,60,90); b.Parent=frame; b.MouseButton1Click:Connect(fn) end
+boton("IR Y SACAR GASOLINA",10,312,irYSacar)
+boton("COPIAR DATOS",225,312,function() if setclipboard then setclipboard(table.concat(lineas,"\n")); log("Copiado") end end)
+log("Listo. Dale IR Y SACAR GASOLINA")
+inventario("Inicio")
