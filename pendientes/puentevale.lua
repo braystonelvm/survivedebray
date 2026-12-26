@@ -3,7 +3,15 @@
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
-local URL = "https://raw.githubusercontent.com/braystonelvm/survivedebray/main/pendientes/comandosvale.json"
+local URL = "https://api.github.com/repos/braystonelvm/survivedebray/contents/pendientes/comandosvale.json?ref=main"
+local function fetch()
+  local req = (syn and syn.request) or http_request or request
+  if req then
+    local r = req({Url=URL.."&t="..os.time(), Method="GET", Headers={["Accept"]="application/vnd.github.raw+json"}})
+    return r.Body
+  end
+  return game:HttpGet("https://raw.githubusercontent.com/braystonelvm/survivedebray/main/pendientes/comandosvale.json?t="..os.time())
+end
 if player:FindFirstChild("PuenteValeGui") then player.PuenteValeGui:Destroy() end
 local gui = Instance.new("ScreenGui"); gui.Name="PuenteValeGui"; gui.ResetOnSpawn=false; gui.Parent=player:WaitForChild("PlayerGui")
 local frame = Instance.new("Frame"); frame.Size=UDim2.new(0,320,0,150); frame.Position=UDim2.new(0,20,0,80); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
@@ -13,7 +21,7 @@ local info = Instance.new("TextLabel"); info.Size=UDim2.new(1,-10,0,40); info.Po
 local lastId = 0
 local colors = {verde=Color3.fromRGB(120,255,150), rojo=Color3.fromRGB(255,110,110), azul=Color3.fromRGB(120,180,255), amarillo=Color3.fromRGB(255,230,120), rosa=Color3.fromRGB(255,150,200)}
 while gui.Parent do
-  local ok, data = pcall(function() return HttpService:JSONDecode(game:HttpGet(URL.."?t="..os.time())) end)
+  local ok, data = pcall(function() return HttpService:JSONDecode(fetch()) end)
   if ok and type(data)=="table" then
     msg.Text = tostring(data.mensaje or "")
     if colors[data.color] then msg.TextColor3 = colors[data.color] end
