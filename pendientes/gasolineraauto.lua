@@ -1,9 +1,9 @@
--- GASOLINERA AUTO V6 SALE DE LA CASA (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V7 ESCAPE (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V6 SALE DE LA CASA"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V7 ESCAPE"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -35,7 +35,7 @@ local function volarA(destino)
   local r=root(); if not r then return false end
   local hum=player.Character:FindFirstChildOfClass("Humanoid")
   local Pathfinding=game:GetService("PathfindingService")
-  for intento=1,4 do
+  for intento=1,8 do
     local path=Pathfinding:CreatePath({AgentRadius=1.5,AgentHeight=5,AgentCanJump=true,WaypointSpacing=3})
     local ok,err=pcall(function() path:ComputeAsync(r.Position,destino) end)
     if ok and path.Status==Enum.PathStatus.Success then
@@ -48,10 +48,11 @@ local function volarA(destino)
         while (Vector3.new(r.Position.X,0,r.Position.Z)-Vector3.new(wp.Position.X,0,wp.Position.Z)).Magnitude>3 and os.clock()-t<8 do
           if (r.Position-ultimaPos).Magnitude>1.5 then ultimaPos=r.Position; ultimoAvance=os.clock() end
           if os.clock()-ultimoAvance>1.5 then
-            log("Atascado en esquina, salto y retrocedo")
-            hum.Jump=true
-            local atras=r.Position-r.CFrame.LookVector*6
-            hum:MoveTo(atras); task.wait(0.7)
+            log("Atascado, escape: subo y avanzo por arriba")
+            local dir=(destino-r.Position); dir=Vector3.new(dir.X,0,dir.Z).Unit
+            for paso=1,20 do r.CFrame=CFrame.new(r.Position+Vector3.new(0,0.8,0)+dir*0.6); task.wait(0.05) end
+            for paso=1,20 do r.CFrame=CFrame.new(r.Position+dir*1.2); task.wait(0.05) end
+            log("Escape hecho, ahora en "..tostring(r.Position))
             atascado=true; break
           end
           task.wait(0.15)
@@ -79,6 +80,8 @@ local function irYSacar()
     local g=lista[1]; log("Cercana en "..tostring(g.pos).." parte="..(g.parte and g.parte:GetFullName() or "?"))
     volarA(g.pos+Vector3.new(0,0,6))
     task.wait(0.5)
+    local distFinal=(root().Position-g.pos).Magnitude
+    if distFinal>12 then log("NO llegue (dist="..math.floor(distFinal).."), no activo el prompt. COPIAR DATOS"); corriendo=false; return end
     log("Prompt Enabled="..tostring(g.prompt.Enabled).." Hold="..g.prompt.HoldDuration)
     if fireproximityprompt then
       local holdOriginal=g.prompt.HoldDuration
