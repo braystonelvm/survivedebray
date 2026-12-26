@@ -1,9 +1,9 @@
--- GASOLINERA AUTO V7 ESCAPE (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V8 ESCALERA DE ESCAPE (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V7 ESCAPE"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V8 ESCALERA DE ESCAPE"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -48,11 +48,31 @@ local function volarA(destino)
         while (Vector3.new(r.Position.X,0,r.Position.Z)-Vector3.new(wp.Position.X,0,wp.Position.Z)).Magnitude>3 and os.clock()-t<8 do
           if (r.Position-ultimaPos).Magnitude>1.5 then ultimaPos=r.Position; ultimoAvance=os.clock() end
           if os.clock()-ultimoAvance>1.5 then
-            log("Atascado, escape: subo y avanzo por arriba")
+            nivelEscape=nivelEscape+1
             local dir=(destino-r.Position); dir=Vector3.new(dir.X,0,dir.Z).Unit
-            for paso=1,20 do r.CFrame=CFrame.new(r.Position+Vector3.new(0,0.8,0)+dir*0.6); task.wait(0.05) end
-            for paso=1,20 do r.CFrame=CFrame.new(r.Position+dir*1.2); task.wait(0.05) end
-            log("Escape hecho, ahora en "..tostring(r.Position))
+            local lado=Vector3.new(-dir.Z,0,dir.X)
+            if nivelEscape==1 then
+              log("Escape 1: salto y camino de lado")
+              hum.Jump=true; hum:MoveTo(r.Position+lado*8); task.wait(1)
+            elseif nivelEscape==2 then
+              log("Escape 2: trepo la montanita saltando hacia adelante")
+              for i=1,6 do hum.Jump=true; hum:MoveTo(r.Position+dir*8); task.wait(0.45) end
+            elseif nivelEscape==3 then
+              log("Escape 3: empujon hacia arriba y adelante")
+              r.AssemblyLinearVelocity=dir*25+Vector3.new(0,45,0); task.wait(1)
+            elseif nivelEscape==4 then
+              log("Escape 4: subo por arriba de la casa y avanzo")
+              for paso=1,25 do r.CFrame=CFrame.new(r.Position+Vector3.new(0,0.9,0)+dir*0.5); task.wait(0.05) end
+              for paso=1,25 do r.CFrame=CFrame.new(r.Position+dir*1.4); task.wait(0.05) end
+            else
+              log("Escape 5 ULTIMO: noclip atravesando hasta salir")
+              local partes={}
+              for _,d in ipairs(player.Character:GetDescendants()) do if d:IsA("BasePart") then partes[d]=d.CanCollide; d.CanCollide=false end end
+              for paso=1,40 do r.CFrame=CFrame.new(r.Position+dir*1.5+Vector3.new(0,0.2,0)); task.wait(0.05) end
+              for d,v in pairs(partes) do if d.Parent then d.CanCollide=v end end
+              nivelEscape=0
+            end
+            log("Escape nivel "..nivelEscape.." hecho, ahora en "..tostring(r.Position))
             atascado=true; break
           end
           task.wait(0.15)
@@ -70,12 +90,12 @@ local function volarA(destino)
   log("Llegue, dist="..math.floor((r.Position-destino).Magnitude))
   return true
 end
-local corriendo=false
+local corriendo=false; local nivelEscape=0
 local function irYSacar()
   if corriendo then return end; corriendo=true
   task.spawn(function()
     inventario("Antes")
-    local lista=gasolineras(); log("Gasolineras: "..#lista)
+    nivelEscape=0; local lista=gasolineras(); log("Gasolineras: "..#lista)
     if #lista==0 then corriendo=false; return end
     local g=lista[1]; log("Cercana en "..tostring(g.pos).." parte="..(g.parte and g.parte:GetFullName() or "?"))
     volarA(g.pos+Vector3.new(0,0,6))
