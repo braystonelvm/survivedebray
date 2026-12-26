@@ -15,7 +15,7 @@ end
 if player:FindFirstChild("PuenteValeGui") then player.PuenteValeGui:Destroy() end
 local gui = Instance.new("ScreenGui"); gui.Name="PuenteValeGui"; gui.ResetOnSpawn=false; gui.Parent=player:WaitForChild("PlayerGui")
 local frame = Instance.new("Frame"); frame.Size=UDim2.new(0,320,0,150); frame.Position=UDim2.new(0,20,0,80); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title = Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,30); title.BackgroundTransparency=1; title.TextColor3=Color3.new(1,1,1); title.Font=Enum.Font.GothamBold; title.TextSize=16; title.Text="PUENTE VALE V6"; title.Parent=frame
+local title = Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,30); title.BackgroundTransparency=1; title.TextColor3=Color3.new(1,1,1); title.Font=Enum.Font.GothamBold; title.TextSize=16; title.Text="PUENTE VALE V7"; title.Parent=frame
 local msg = Instance.new("TextLabel"); msg.Size=UDim2.new(1,-10,0,60); msg.Position=UDim2.new(0,5,0,35); msg.BackgroundTransparency=1; msg.TextColor3=Color3.fromRGB(120,255,150); msg.Font=Enum.Font.Gotham; msg.TextSize=15; msg.TextWrapped=true; msg.Text="Conectando..."; msg.Parent=frame
 local info = Instance.new("TextLabel"); info.Size=UDim2.new(1,-10,0,40); info.Position=UDim2.new(0,5,0,100); info.BackgroundTransparency=1; info.TextColor3=Color3.new(1,1,1); info.Font=Enum.Font.Gotham; info.TextSize=13; info.Text=""; info.Parent=frame
 local lastId = 0
@@ -31,8 +31,15 @@ while gui.Parent do
     if data.id ~= lastId then
       if data.accion == "saltar" and hum then hum.Jump = true end
       if data.accion == "avanzar20" then
-        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-        if root then root.CFrame = root.CFrame + root.CFrame.LookVector * 20 end
+        local char = player.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if char and root then
+          local destino = root.CFrame + root.CFrame.LookVector * 20
+          char:PivotTo(destino)
+          info.Text = info.Text.." pos="..tostring(root.Position)
+        else
+          info.Text = info.Text.." sin personaje"
+        end
       end
       lastId = data.id
     end
