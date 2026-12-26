@@ -1,10 +1,10 @@
--- GASOLINERA AUTO V9 (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V10 REGISTRO TOTAL (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 getgenv().GasAutoVersion=(getgenv().GasAutoVersion or 0)+1; local MI_VERSION=getgenv().GasAutoVersion
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V9"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V10 REGISTRO TOTAL"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -45,7 +45,7 @@ local function volarA(destino)
       local atascado=false
       for i,wp in ipairs(puntos) do
         if wp.Action==Enum.PathWaypointAction.Jump then hum.Jump=true end
-        hum:MoveTo(wp.Position)
+        log("Punto "..i.."/"..#puntos.." en "..tostring(wp.Position).." yo en "..tostring(r.Position)); hum:MoveTo(wp.Position)
         local t=os.clock(); local ultimaPos=r.Position; local ultimoAvance=os.clock()
         while (Vector3.new(r.Position.X,0,r.Position.Z)-Vector3.new(wp.Position.X,0,wp.Position.Z)).Magnitude>3 and os.clock()-t<8 do
           if (r.Position-ultimaPos).Magnitude>1.5 then ultimaPos=r.Position; ultimoAvance=os.clock() end
