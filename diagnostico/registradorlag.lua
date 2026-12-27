@@ -29,5 +29,7 @@ local function analizar()
   log("=== FIN, copia y pasame esto ===")
 end
 Tab:AddButton({Title="ANALIZAR LAG",Callback=function() task.spawn(analizar) end})
+local continuo=false
+Tab:AddToggle("Continuo",{Title="Registrar constantemente (cada 10s)",Default=false,Callback=function(v) continuo=v; if v then task.spawn(function() while continuo do analizar(); task.wait(10) end end) end end})
 Tab:AddButton({Title="COPIAR DATOS",Callback=function() if setclipboard then setclipboard(table.concat(lineas,"\n")) end end})
 log("Registrador de lag listo. Usalo cuando sientas lag y tambien sin lag para comparar.")
