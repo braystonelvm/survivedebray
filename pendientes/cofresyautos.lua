@@ -218,14 +218,14 @@ local function secureFlightStart()
     return true
 end
 
-local function flyMoveTo3D(targetPos, speed, stopDistance)
+local function flyMoveTo3D(targetPos, speed, stopDistance, timeoutSeconds, noSnapOnTimeout)
     stopDistance = stopDistance or 3.2
     local root = getRootPart()
     if not root then return false end
 
     local finalDest = targetPos + Vector3.new(0, 2.2, 0)
     local bodyPos = getOrCreatePhysics(root, root.Position)
-    local timeout = tick() + 25
+    local timeout = tick() + (timeoutSeconds or 25)
     local lastPos = root.Position
     local stuckCounter = 0
 
@@ -263,7 +263,7 @@ local function flyMoveTo3D(targetPos, speed, stopDistance)
         bodyPos.Position = nextStep
     end
 
-    if bodyPos then bodyPos.Position = finalDest end
+    if bodyPos and not noSnapOnTimeout then bodyPos.Position = finalDest end
     return false
 end
 
@@ -570,7 +570,7 @@ MainCorner.Parent = MainFrame
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 36)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
-TitleBar.Text = "  📦 COFRES COMPLETO V5.2 + TRUCKS + ZHUB"
+TitleBar.Text = "  📦 COFRES COMPLETO V5.2 + TRUCKS + ZHUB + PANEL"
 TitleBar.TextColor3 = Color3.fromRGB(255, 170, 0)
 TitleBar.TextSize = 11
 TitleBar.Font = Enum.Font.GothamBold
@@ -1123,7 +1123,7 @@ local function getTruckActionPrompts(model)
 end
 
 -- Martillo de reparacion (chatarrero.lua repairCarWithHammer, acotado en tiempo)
-local function repairWithHammer(model)
+local function repairWithHammer(model, hardDeadline)
     local char = lp.Character
     local hum = getHumanoid()
     local bp = lp:FindFirstChild("Backpack")
@@ -1138,7 +1138,7 @@ local function repairWithHammer(model)
     end
 
     local previousTool = char:FindFirstChildOfClass("Tool")
-    local deadline = tick() + Config.TruckAttemptSeconds
+    local deadline = math.min(tick() + Config.TruckAttemptSeconds, hardDeadline or math.huge)
     local swings = 0
     while State.Running and tick() < deadline do
         local destroyed = isTruckDestroyed(model)
@@ -1175,7 +1175,7 @@ local function truckNowRepaired(model)
 end
 
 -- UNA visita = UN intento. Si falla: cooldown largo y a seguir con cofres.
-local function attemptTruckRepair(target)
+local function attemptTruckRepairInner(target, hardDeadline)
     local entry, model, anchor = target.Entry, target.Model, target.Anchor
     entry.Attempts = entry.Attempts + 1
     State.TotalTruckAttempts = State.TotalTruckAttempts + 1
@@ -1192,8 +1192,15 @@ local function attemptTruckRepair(target)
             approachPos = anchor.Position + away.Unit * 6
         end
     end
-    flyMoveTo3D(approachPos, Config.FlySpeed, 3.0)
+    local arrived = flyMoveTo3D(approachPos, Config.FlySpeed, 3.0,
+        math.max(1, hardDeadline - tick()), true)
+    log("Truck #%d llegada al costado: arrived=%s | quedan %.1fs del intento",
+        entry.Id, tostring(arrived), math.max(0, hardDeadline - tick()))
     if not State.Running then return end
+    if tick() >= hardDeadline then
+        log("Truck #%d TIMEOUT duro de 20s yendo al truck: cooldown 10 min, sigo patrullando.", entry.Id)
+        return
+    end
     task.wait(0.3)
 
     if not model.Parent then
@@ -1218,7 +1225,10 @@ local function attemptTruckRepair(target)
     local prompts = getTruckActionPrompts(model)
     log("Prompts de accion habilitados: %d", #prompts)
     for i, prompt in ipairs(prompts) do
-        if i > 3 or not State.Running then break end
+        if i > 3 or not State.Running or tick() >= hardDeadline then
+            log("Truck #%d prompts detenidos (limite/tiempo): sigo con el cierre del intento.", entry.Id)
+            break
+        end
         local fired = firePromptOnce(prompt)
         log("Prompt disparado: Object='%s' Action='%s' fired=%s",
             tostring(prompt.ObjectText), tostring(prompt.ActionText), tostring(fired))
@@ -1227,8 +1237,11 @@ local function attemptTruckRepair(target)
     end
 
     -- 2) Repair Hammer unos segundos, solo si sigue destruido.
-    if State.Running and not truckNowRepaired(model) then
-        repairWithHammer(model)
+    if State.Running and tick() < hardDeadline and not truckNowRepaired(model) then
+        repairWithHammer(model, hardDeadline)
+    else
+        log("Truck #%d sin martillo: reparado=%s | quedan %.1fs", entry.Id,
+            tostring(truckNowRepaired(model)), math.max(0, hardDeadline - tick()))
     end
     task.wait(0.5)
 
@@ -1247,6 +1260,34 @@ local function attemptTruckRepair(target)
         log("RESULTADO truck #%d: FALLO en intento %d. Cooldown %ds (sin bucle). Chatarra: %s",
             entry.Id, entry.Attempts, Config.TruckRetryCooldown, scrapSnapshot())
     end
+end
+
+-- Envoltura anti-atasco: UN intento por visita, timeout duro 20s.
+-- Se marca cooldown ANTES de intentar: si algo falla, errora o no progresa,
+-- nunca se reintenta en bucle ni queda pegado al truck; sigue con cofres.
+local function attemptTruckRepair(target)
+    local entry = target.Entry
+    local hardDeadline = tick() + 20
+    entry.State = "cooldown"
+    entry.CooldownUntil = tick() + Config.TruckRetryCooldown
+    log("Truck #%d: intento unico con timeout duro 20s; cooldown pre-marcado 10 min.", entry.Id)
+    local ok, err = pcall(attemptTruckRepairInner, target, hardDeadline)
+    if not ok then
+        log("Truck #%d ERROR en el intento: %s | cooldown 10 min, sigo patrullando.", entry.Id, tostring(err))
+    end
+    if entry.State ~= "done" and entry.State ~= "fine" then
+        entry.State = "cooldown"
+        entry.CooldownUntil = math.max(entry.CooldownUntil or 0, tick() + Config.TruckRetryCooldown)
+        State.CurrentStatus = string.format("⏳ Truck #%d en cooldown 10 min. Sigo patrullando cofres.", entry.Id)
+    end
+    -- Despegarse del truck: subir y alejarse antes de seguir patrullando.
+    local root = getRootPart()
+    if State.Running and root then
+        local escapePos = root.Position + Vector3.new(0, 14, 0)
+        log("Truck #%d: despegandome hacia arriba para seguir patrullando.", entry.Id)
+        flyMoveTo3D(escapePos, Config.FlySpeed, 3.0, 3, true)
+    end
+    log("Truck #%d: intento cerrado (estado=%s). Continúa la patrulla de cofres.", entry.Id, entry.State)
 end
 
 
@@ -1327,7 +1368,12 @@ task.spawn(function()
                     attemptTruckRepair(truckTarget)
                 end
 
-                local nearbyChest = (not truckTarget) and getNearestUnvisitedChestNearby(myPos, State.NearbyRadarRadius) or nil
+                if truckTarget then
+                    local rootNow = getRootPart()
+                    myPos = rootNow and rootNow.Position or myPos
+                    log("Tras el truck sigo patrullando cofres en el mismo ciclo.")
+                end
+                local nearbyChest = getNearestUnvisitedChestNearby(myPos, State.NearbyRadarRadius)
 
                 if nearbyChest then
                     State.CurrentStatus = string.format("📦 Cofre CERRADO a %d studs: '%s'", math.floor(nearbyChest.Dist), nearbyChest.Name)
@@ -1478,4 +1524,100 @@ task.spawn(function()
         end
     end
 end)
+
+-- ==============================================================================
+-- AGREGADO: PANEL HUD DE TRUCKS (contador + lista, ubicacion y distancia)
+-- Solo lectura del registro existente; no quita ni cambia ninguna funcion.
+-- ==============================================================================
+local TruckPanel = Instance.new("Frame")
+TruckPanel.Name = "TruckPanelHUD"
+TruckPanel.Size = UDim2.new(0, 300, 0, 340)
+TruckPanel.Position = UDim2.new(1, -310, 0, 10)
+TruckPanel.BackgroundColor3 = Color3.fromRGB(15, 17, 23)
+TruckPanel.BackgroundTransparency = 0.15
+TruckPanel.Active = true
+TruckPanel.Draggable = true
+TruckPanel.Parent = ScreenGui
+local TruckPanelCorner = Instance.new("UICorner")
+TruckPanelCorner.CornerRadius = UDim.new(0, 10)
+TruckPanelCorner.Parent = TruckPanel
+
+local TruckPanelTitle = Instance.new("TextLabel")
+TruckPanelTitle.Size = UDim2.new(1, 0, 0, 30)
+TruckPanelTitle.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
+TruckPanelTitle.Text = "🚚 TRUCKS: 0 total | 0 destruidos"
+TruckPanelTitle.TextColor3 = Color3.fromRGB(255, 170, 0)
+TruckPanelTitle.TextSize = 12
+TruckPanelTitle.Font = Enum.Font.GothamBold
+TruckPanelTitle.Parent = TruckPanel
+
+local TruckPanelList = Instance.new("ScrollingFrame")
+TruckPanelList.Size = UDim2.new(1, -12, 1, -42)
+TruckPanelList.Position = UDim2.new(0, 6, 0, 36)
+TruckPanelList.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+TruckPanelList.BorderSizePixel = 0
+TruckPanelList.ScrollBarThickness = 6
+TruckPanelList.CanvasSize = UDim2.new(0, 0, 0, 0)
+TruckPanelList.Parent = TruckPanel
+
+local TruckPanelText = Instance.new("TextLabel")
+TruckPanelText.Size = UDim2.new(1, -8, 0, 0)
+TruckPanelText.Position = UDim2.new(0, 4, 0, 2)
+TruckPanelText.BackgroundTransparency = 1
+TruckPanelText.TextColor3 = Color3.fromRGB(230, 240, 255)
+TruckPanelText.TextSize = 11
+TruckPanelText.Font = Enum.Font.Code
+TruckPanelText.TextXAlignment = Enum.TextXAlignment.Left
+TruckPanelText.TextYAlignment = Enum.TextYAlignment.Top
+TruckPanelText.Text = "Escaneando trucks..."
+TruckPanelText.Parent = TruckPanelList
+
+task.spawn(function()
+    while TruckPanel.Parent do
+        local ok, err = pcall(function()
+            local root = getRootPart()
+            local myPos = root and root.Position or Vector3.zero
+            local rows, destroyedCount = {}, 0
+            for _, entry in ipairs(TruckRegistry) do
+                local pos = entry.LastPos
+                if entry.Anchor and entry.Anchor.Parent then
+                    pos = entry.Anchor.Position
+                    entry.LastPos = pos
+                end
+                local estado
+                if entry.State == "done" then
+                    estado = "✅ desbloqueado"
+                elseif entry.Model and entry.Model.Parent and isTruckDestroyed(entry.Model) then
+                    estado = "💥 destruido"
+                    destroyedCount = destroyedCount + 1
+                    if entry.State == "cooldown" then
+                        local mins = math.max(0, math.ceil((entry.CooldownUntil - tick()) / 60))
+                        estado = estado .. " (reintento en " .. mins .. " min)"
+                    end
+                else
+                    estado = "🟢 sano"
+                end
+                local dist = (pos - myPos).Magnitude
+                table.insert(rows, {Dist = dist, Text = string.format("#%d %s\n   📍 X=%d Z=%d | 📏 %d studs",
+                    entry.Id, estado, math.floor(pos.X + 0.5), math.floor(pos.Z + 0.5), math.floor(dist + 0.5))})
+            end
+            table.sort(rows, function(a, b) return a.Dist < b.Dist end)
+            TruckPanelTitle.Text = string.format("🚚 TRUCKS: %d total | %d destruidos", #TruckRegistry, destroyedCount)
+            if #rows == 0 then
+                TruckPanelText.Text = "Sin trucks detectados todavia.\nUsa RE-ESCANEAR TRUCKS."
+            else
+                local lines = {}
+                for _, row in ipairs(rows) do table.insert(lines, row.Text) end
+                TruckPanelText.Text = table.concat(lines, "\n")
+            end
+            local h = math.max(30, #rows * 30 + 8)
+            TruckPanelText.Size = UDim2.new(1, -8, 0, h)
+            TruckPanelList.CanvasSize = UDim2.new(0, 0, 0, h)
+        end)
+        if not ok then TruckPanelText.Text = "Panel trucks: " .. tostring(err) end
+        task.wait(2)
+    end
+end)
+log("Panel HUD de trucks activo: contador, lista, ubicacion y distancia cada 2s.")
+
 log("Cofres completo listo: original V5.2 + trucks destruidos + ZHUB siempre activo.")
