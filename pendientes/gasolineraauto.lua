@@ -1,10 +1,10 @@
--- GASOLINERA AUTO V26 ZIGZAG SUAVE (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
+-- GASOLINERA AUTO V27 EVASION DE TU CODIGO GRANDE (lincoln) - va a la gasolinera cercana, saca gasolina y registra todo
 local Players=game:GetService("Players"); local player=Players.LocalPlayer
 getgenv().GasAutoVersion=(getgenv().GasAutoVersion or 0)+1; local MI_VERSION=getgenv().GasAutoVersion
 if player.PlayerGui:FindFirstChild("GasAutoGui") then player.PlayerGui.GasAutoGui:Destroy() end
 local gui=Instance.new("ScreenGui"); gui.Name="GasAutoGui"; gui.ResetOnSpawn=false; gui.Parent=player.PlayerGui
 local frame=Instance.new("Frame"); frame.Size=UDim2.new(0,430,0,380); frame.Position=UDim2.new(0,10,0,70); frame.BackgroundColor3=Color3.fromRGB(25,25,35); frame.Parent=gui
-local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V26 ZIGZAG SUAVE"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
+local title=Instance.new("TextLabel"); title.Size=UDim2.new(1,0,0,28); title.Text="GASOLINERA AUTO V27 EVASION DE TU CODIGO GRANDE"; title.TextColor3=Color3.new(1,1,1); title.BackgroundTransparency=1; title.Font=Enum.Font.GothamBold; title.Parent=frame
 local box=Instance.new("TextBox"); box.Size=UDim2.new(1,-20,0,270); box.Position=UDim2.new(0,10,0,32); box.TextWrapped=true; box.TextXAlignment=Enum.TextXAlignment.Left; box.TextYAlignment=Enum.TextYAlignment.Top; box.Font=Enum.Font.Code; box.TextSize=12; box.TextColor3=Color3.fromRGB(200,255,200); box.BackgroundColor3=Color3.fromRGB(15,15,20); box.Parent=frame
 local lineas={}
 local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); if #lineas>250 then table.remove(lineas,1) end; box.Text=table.concat(lineas,"\n") end
@@ -88,25 +88,20 @@ local function volarA(destino)
             log("Escape nivel "..nivelEscape.." hecho, ahora en "..tostring(r.Position))
             atascado=true; break
           end
-          -- evitar zombies: solo circulo alrededor
-          local partes=workspace:GetPartBoundsInRadius(r.Position,30)
-          local vistos={}
-          for _,parte in ipairs(partes) do
-            local m=parte:FindFirstAncestorOfClass("Model")
-            if m and m~=player.Character and not vistos[m] and m:FindFirstChildOfClass("Humanoid") then
-              vistos[m]=true
-              local hr=m:FindFirstChild("HumanoidRootPart") or parte
-              if (hr.Position-r.Position).Magnitude<20 then
-                log("Zombie en mi circulo ("..m.Name.."), zigzag suave")
-                local avance=(wp.Position-r.Position); avance=Vector3.new(avance.X,0,avance.Z).Unit
-                local costado=Vector3.new(-avance.Z,0,avance.X)
-                if (r.Position-hr.Position):Dot(costado)<0 then costado=-costado end
-                hum:MoveTo(r.Position+avance*10+costado*8); task.wait(0.55)
-                hum:MoveTo(r.Position+avance*10-costado*6); task.wait(0.55)
-                hum:MoveTo(wp.Position)
-                break
+          -- evitar zombies: mismo sistema de defensanocturna (vector de repulsion)
+          local avoidVector=Vector3.zero; local charFolder=workspace:FindFirstChild("Characters") or workspace
+          for _,ent in ipairs(charFolder:GetChildren()) do
+            if ent:IsA("Model") and ent~=player.Character and not Players:GetPlayerFromCharacter(ent) then
+              local eRoot=ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart
+              if eRoot then local offset=r.Position-eRoot.Position; local eDist=offset.Magnitude
+                if eDist<=14 and eDist>0.5 then avoidVector=avoidVector+(Vector3.new(offset.X,0,offset.Z).Unit*(15-eDist)*1.8) end
               end
             end
+          end
+          if avoidVector.Magnitude>0 then
+            local horiz=wp.Position-r.Position; local runDir=(Vector3.new(horiz.X,0,horiz.Z).Unit+avoidVector).Unit
+            r.AssemblyLinearVelocity=Vector3.new(runDir.X*hum.WalkSpeed,r.AssemblyLinearVelocity.Y,runDir.Z*hum.WalkSpeed)
+            hum:MoveTo(r.Position+runDir*10)
           end
           task.wait(0.15)
         end
