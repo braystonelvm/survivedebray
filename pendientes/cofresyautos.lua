@@ -1,5 +1,5 @@
 -- ==============================================================================
--- COFRES COMPLETO: CHEST & LOOT ROAMER V5.2 ORIGINAL + TRUCKS + ZHUB (sin quitar funciones)
+-- COFRES COMPLETO: CHEST & LOOT ROAMER V5.2 ORIGINAL + SOLO TRUCKS V2 + ZHUB (sin quitar funciones)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -572,7 +572,7 @@ MainCorner.Parent = MainFrame
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 36)
 TitleBar.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
-TitleBar.Text = "  📦 COFRES COMPLETO V5.2 + TRUCKS + ZHUB + PANEL"
+TitleBar.Text = "  📦 COFRES COMPLETO V5.2 SOLO TRUCKS V2 + ZHUB + PANEL"
 TitleBar.TextColor3 = Color3.fromRGB(255, 170, 0)
 TitleBar.TextSize = 11
 TitleBar.Font = Enum.Font.GothamBold
