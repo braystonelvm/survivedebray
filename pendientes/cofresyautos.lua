@@ -44,6 +44,8 @@ local State = {
     FuelOnlyMode = false,
     FuelScanRadius = 500,
     TrucksEnabled = true,
+    TrucksOnlyMode = false,
+    TruckPatrolStep = 1,
     TotalTrucksRepaired = 0,
     TotalTruckAttempts = 0
 }
@@ -556,7 +558,7 @@ ScreenGui.ResetOnSpawn = false
 ScreenGui.Parent = GuiParent
 
 local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 440, 0, 440)
+MainFrame.Size = UDim2.new(0, 440, 0, 482)
 MainFrame.Position = UDim2.new(0.5, -220, 0.5, -197)
 MainFrame.BackgroundColor3 = Color3.fromRGB(15, 17, 23)
 MainFrame.Active = true
@@ -712,6 +714,40 @@ createBtn("🧹 LIMPIAR REGISTRO TRUCKS", Color3.fromRGB(35, 40, 50), UDim2.new(
     table.clear(TruckRegistry)
     scanTrucks(true)
     log("Registro de trucks limpiado y re-escaneado: %d", #TruckRegistry)
+end)
+
+-- Botón: MODO SOLO TRUCKS (recorre todo el mapa escaneando solo trucks)
+local TrucksOnlyBtn
+TrucksOnlyBtn = createBtn("🚚 SOLO TRUCKS: OFF", Color3.fromRGB(45, 50, 65), UDim2.new(0, 10, 0, 414), UDim2.new(1, -20, 0, 34), function()
+    State.TrucksOnlyMode = not State.TrucksOnlyMode
+    if State.TrucksOnlyMode then
+        TrucksOnlyBtn.BackgroundColor3 = Color3.fromRGB(220, 120, 20)
+        TrucksOnlyBtn.Text = "🚚 SOLO TRUCKS: ON (recorriendo mapa)"
+        State.TruckPatrolStep = 1
+        State.CurrentStatus = "🚚 SOLO TRUCKS: recorriendo todo el mapa escaneando trucks..."
+        if not State.Running then
+            State.Running = true
+            State.Paused = false
+            State.NoclipEnabled = false
+            State.ReturningToBase = false
+            secureFlightStart()
+            task.spawn(function()
+                for sec = 3, 1, -1 do
+                    if not State.Running then break end
+                    State.CurrentStatus = string.format("Fly activo. Noclip en %ds...", sec)
+                    task.wait(1)
+                end
+                if State.Running then
+                    State.NoclipEnabled = true
+                    State.CurrentStatus = "🚚 SOLO TRUCKS: recorriendo todo el mapa escaneando trucks..."
+                end
+            end)
+        end
+    else
+        TrucksOnlyBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+        TrucksOnlyBtn.Text = "🚚 SOLO TRUCKS: OFF"
+        State.CurrentStatus = "Modo normal: cofres, fuel y trucks."
+    end
 end)
 
 -- Botón Flotante para Delta
@@ -1340,8 +1376,37 @@ task.spawn(function()
             local root = getRootPart()
             local myPos = root and root.Position or BaseCenter
 
+            -- MODO SOLO TRUCKS: recorre todo el mapa escaneando solo trucks
+            if State.TrucksOnlyMode then
+                scanTrucks(false)
+                local truckTarget = getNearestDestroyedTruck(myPos, 100000)
+                if truckTarget then
+                    State.CurrentStatus = string.format("🚚 SOLO TRUCKS: truck destruido a %d studs, yendo a reparar...", math.floor(truckTarget.Dist))
+                    attemptTruckRepair(truckTarget)
+                else
+                    local waypoints = buildExplorationWaypoints()
+                    if #waypoints > 0 then
+                        if State.TruckPatrolStep > #waypoints then State.TruckPatrolStep = 1 end
+                        local targetWp = waypoints[State.TruckPatrolStep]
+                        local flatDiff = Vector3.new(targetWp.X - myPos.X, 0, targetWp.Z - myPos.Z)
+                        local distToWp = flatDiff.Magnitude
+                        State.CurrentStatus = string.format("🚚 SOLO TRUCKS: escaneando mapa, punto #%d/%d (%d studs)...", State.TruckPatrolStep, #waypoints, math.floor(distToWp))
+                        if distToWp <= 28.0 then
+                            State.TruckPatrolStep = State.TruckPatrolStep + 1
+                        else
+                            -- Vuela en tramos cortos para re-escanear trucks en el camino
+                            local stepLen = math.min(300, distToWp)
+                            local stepTarget = myPos + flatDiff.Unit * stepLen
+                            stepTarget = Vector3.new(stepTarget.X, targetWp.Y, stepTarget.Z)
+                            flyMoveTo3D(stepTarget, State.FlySpeed, 10.0, 12)
+                        end
+                    else
+                        task.wait(1.0)
+                    end
+                end
+
             -- MODO FUEL
-            if State.FuelOnlyMode then
+            elseif State.FuelOnlyMode then
                 local fuelTarget = getNearestBaseFuelCan(myPos)
                 if fuelTarget then
                     State.CurrentStatus = string.format("⛽ Yendo a galón (%d studs)...", math.floor(fuelTarget.Dist))
@@ -1436,13 +1501,14 @@ task.spawn(function()
         StatusBox.Text = string.format(
             "ESTADO: %s\n" ..
             "Filtro de Basura (25 ítems): %s\n" ..
-            "Modo Fuel Exterior: %s (%d-%d studs)\n" ..
+            "Modo Fuel Exterior: %s (%d-%d studs) | Solo Trucks: %s\n" ..
             "Cofres Cerrados Saqueados: %d | Ítems: %d",
             State.CurrentStatus,
             State.FilterBlacklist and "ACTIVADO" or "DESACTIVADO",
             State.FuelOnlyMode and "ACTIVADO" or "DESACTIVADO",
             BASE_SAFE_RADIUS,
             State.FuelScanRadius,
+            State.TrucksOnlyMode and "ACTIVADO" or "DESACTIVADO",
             State.TotalChestsLooted,
             State.TotalItemsCollected
         )
