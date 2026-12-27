@@ -844,16 +844,47 @@ local btnGas=Instance.new("TextButton"); btnGas.Size=UDim2.new(0,195,0,36); btnG
 btnGas.MouseButton1Click:Connect(function() if setclipboard then setclipboard(table.concat(lineasGas,"\n")) end end)
 local visitadasGas={}
 local function caminarGas(destino)
-  local _,root,hum=getCharacterParts(); if not root then return end
-  for intento=1,30 do
-    if (root.Position-destino).Magnitude<7 then return true end
-    hum:MoveTo(destino); task.wait(0.7)
-    if intento%5==0 then hum.Jump=true end
+  local _,root,hum=getCharacterParts(); if not root then return false end
+  local Pathfinding=game:GetService("PathfindingService"); local nivel=0
+  while (root.Position-destino).Magnitude>6 do
+    local path=Pathfinding:CreatePath({AgentRadius=2,AgentHeight=5,AgentCanJump=true,WaypointSpacing=4})
+    local ok=pcall(function() path:ComputeAsync(root.Position,destino) end)
+    local puntos=(ok and path.Status==Enum.PathStatus.Success) and path:GetWaypoints() or {{Position=destino}}
+    local trabado=false
+    for _,wp in ipairs(puntos) do
+      if wp.Position.Y-root.Position.Y>3.5 then local meta=wp.Position+Vector3.new(0,3,0); for paso=1,20 do root.CFrame=CFrame.new(root.Position:Lerp(meta,paso/20)); task.wait(0.05) end end
+      hum:MoveTo(wp.Position); local ultima=999; local avance=tick(); local t=tick()
+      while (Vector3.new(root.Position.X,0,root.Position.Z)-Vector3.new(wp.Position.X,0,wp.Position.Z)).Magnitude>3 and tick()-t<8 do
+        local dist=(Vector3.new(root.Position.X,0,root.Position.Z)-Vector3.new(wp.Position.X,0,wp.Position.Z)).Magnitude
+        if dist<ultima-1 then ultima=dist; avance=tick() end
+        if tick()-avance>1.2 then
+          nivel=nivel+1; local dir=destino-root.Position; dir=Vector3.new(dir.X,0,dir.Z).Unit; local lado=Vector3.new(-dir.Z,0,dir.X)
+          logGas("Trabado yendo por gasolina, escape "..nivel)
+          if nivel==1 then hum.Jump=true; task.wait(0.35); hum.Jump=true; hum:MoveTo(root.Position+lado*10); task.wait(0.8); hum.Jump=true; hum:MoveTo(root.Position-lado*10); task.wait(0.8)
+          elseif nivel==2 then for i=1,6 do hum.Jump=true; hum:MoveTo(root.Position+dir*8); task.wait(0.45) end
+          elseif nivel==3 then root.AssemblyLinearVelocity=dir*25+Vector3.new(0,45,0); task.wait(1)
+          else for paso=1,25 do root.CFrame=CFrame.new(root.Position+Vector3.new(0,0.9,0)+dir*0.5); task.wait(0.05) end; for paso=1,25 do root.CFrame=CFrame.new(root.Position+dir*1.4); task.wait(0.05) end; nivel=0 end
+          trabado=true; break
+        end
+        local avoid=Vector3.zero; local folder=workspace:FindFirstChild("Characters") or workspace
+        for _,ent in ipairs(folder:GetChildren()) do
+          if ent:IsA("Model") and ent~=lp.Character and not Players:GetPlayerFromCharacter(ent) then
+            local e=ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart
+            if e then local off=root.Position-e.Position; local d=off.Magnitude; if d<=14 and d>0.5 then avoid=avoid+(Vector3.new(off.X,0,off.Z).Unit*(15-d)*1.8) end end
+          end
+        end
+        if avoid.Magnitude>0 then local h=wp.Position-root.Position; local run=(Vector3.new(h.X,0,h.Z).Unit+avoid).Unit; hum:MoveTo(root.Position+run*10) end
+        task.wait(0.15)
+      end
+      if trabado then break end
+    end
   end
-  return (root.Position-destino).Magnitude<10
+  return true
 end
 task.spawn(function()
-  logGas("Spider gasolina listo: vigilando gasolineras a 40 studs")
+  local tiles0=workspace.Map and workspace.Map:FindFirstChild("Tiles"); local total=0
+  if tiles0 then for _,tile in ipairs(tiles0:GetChildren()) do if tile.Name=="Gas Station" then total=total+1; logGas("Gasolinera registrada en "..tostring(tile:GetPivot().Position)) end end end
+  logGas("Spider gasolina listo: "..total.." gasolineras registradas, vigilando a 40 studs")
   while true do
     task.wait(1)
     local _,root,hum=getCharacterParts()
