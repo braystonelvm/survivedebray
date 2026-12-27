@@ -837,11 +837,6 @@ Window:SelectTab(1)
 
 -- REMASTER GASOLINA: al pasar a 40 studs de una gasolinera, baja, saca gasolina, echa al auto y sigue manejando
 local lineasGas={}
-local guiGas=Instance.new("ScreenGui"); guiGas.Name="SpiderGasGui"; guiGas.ResetOnSpawn=false; guiGas.Parent=lp.PlayerGui
-local cajaGas=Instance.new("TextBox"); cajaGas.Size=UDim2.new(0,430,0,180); cajaGas.Position=UDim2.new(0,10,0,320); cajaGas.TextWrapped=true; cajaGas.TextXAlignment=Enum.TextXAlignment.Left; cajaGas.TextYAlignment=Enum.TextYAlignment.Top; cajaGas.Font=Enum.Font.Code; cajaGas.TextSize=12; cajaGas.TextColor3=Color3.fromRGB(200,255,200); cajaGas.BackgroundColor3=Color3.fromRGB(15,15,20); cajaGas.Parent=guiGas
-local function logGas(m) table.insert(lineasGas,os.date("%H:%M:%S").." "..m); cajaGas.Text=table.concat(lineasGas,"\n") end
-local btnGas=Instance.new("TextButton"); btnGas.Size=UDim2.new(0,195,0,36); btnGas.Position=UDim2.new(0,10,0,505); btnGas.Text="COPIAR DATOS"; btnGas.Font=Enum.Font.GothamBold; btnGas.TextColor3=Color3.new(1,1,1); btnGas.BackgroundColor3=Color3.fromRGB(60,60,90); btnGas.Parent=guiGas
-btnGas.MouseButton1Click:Connect(function() if setclipboard then setclipboard(table.concat(lineasGas,"\n")) end end)
 local visitadasGas={}
 local function caminarGas(destino)
   local _,root,hum=getCharacterParts(); if not root then return false end
