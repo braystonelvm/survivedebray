@@ -157,13 +157,13 @@ local function getHumanoid()
     return char and char:FindFirstChildOfClass("Humanoid")
 end
 
+local colisionesOriginales={}
+local function guardarColisiones()
+    local char=lp.Character
+    if char then for _,p in ipairs(char:GetDescendants()) do if p:IsA("BasePart") and colisionesOriginales[p]==nil then colisionesOriginales[p]=p.CanCollide end end end
+end
 local function restoreCollisions()
-    local char = lp.Character
-    if char then
-        for _, p in ipairs(char:GetDescendants()) do
-            if p:IsA("BasePart") then p.CanCollide = true end
-        end
-    end
+    for p,valor in pairs(colisionesOriginales) do if p.Parent then p.CanCollide=valor end end
 end
 
 local function removeAllModifications()
@@ -190,7 +190,7 @@ local function removeAllModifications()
 end
 
 RunService.Stepped:Connect(function()
-    if State.Running and not State.Paused and State.NoclipEnabled then
+    if State.Running and not State.Paused and State.NoclipEnabled then guardarColisiones()
         local char = lp.Character
         if char then
             for _, p in ipairs(char:GetDescendants()) do
@@ -1149,3 +1149,36 @@ end)
 
 logHeader()
 log("Script cargado. Pulsa INICIAR. Trucks registrados al cargar: %d", #TruckRegistry)
+
+-- TELETRANSPORTADOR DE CHATARRA ZHUB (de spider, alcance 12, a base)
+local zhubOn=true; local zhubRecientes={}
+local guiZ=Instance.new("ScreenGui"); guiZ.Name="ZhubHud"; guiZ.ResetOnSpawn=false; guiZ.Parent=lp.PlayerGui
+local btnZ=Instance.new("TextButton"); btnZ.Size=UDim2.new(0,54,0,54); btnZ.Position=UDim2.new(1,-70,0,260); btnZ.Text="ZHUB"; btnZ.Font=Enum.Font.GothamBold; btnZ.TextColor3=Color3.new(1,1,1); btnZ.BackgroundColor3=Color3.fromRGB(30,150,70); btnZ.Parent=guiZ
+local esquinaZ=Instance.new("UICorner"); esquinaZ.CornerRadius=UDim.new(1,0); esquinaZ.Parent=btnZ
+btnZ.MouseButton1Click:Connect(function() zhubOn=not zhubOn; btnZ.BackgroundColor3=zhubOn and Color3.fromRGB(30,150,70) or Color3.fromRGB(90,40,40); log("Teletransportador ZHUB: "..(zhubOn and "ON" or "OFF")) end)
+task.spawn(function()
+  while true do
+    task.wait(0.12)
+    if zhubOn then
+      local root=getRootPart(); local dropped=workspace:FindFirstChild("DroppedItems")
+      if root and dropped then
+        local enviados=0
+        for _,item in ipairs(dropped:GetChildren()) do
+          if enviados>=4 then break end
+          local n=item.Name:lower(); local itemType=tostring(item:GetAttribute("ItemType") or ""):lower()
+          local drag=item:FindFirstChild("ItemDrag",true) or item:FindFirstChildWhichIsA("DragDetector",true)
+          local esRecurso=drag and itemType~="food" and not n:find("carrot") and (((n=="fuel" or n=="refined fuel" or n:find("fuel") or n:find("gas")) and not n:find("mask")) or n:find("scrap") or n:find("refined metal") or n:find("metal") or n:find("chatarra") or n:find("barrel") or n:find("sheet") or itemType=="resource")
+          if esRecurso and not (zhubRecientes[item] and tick()<zhubRecientes[item]) then
+            local parte=item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
+            if parte and (parte.Position-root.Position).Magnitude<=12 and Vector3.new(parte.Position.X,0,parte.Position.Z).Magnitude>45 then
+              zhubRecientes[item]=tick()+0.15; enviados=enviados+1
+              if item:IsA("Model") then for _,p in ipairs(item:GetDescendants()) do if p:IsA("BasePart") then p.Anchored=false end end; item:PivotTo(CFrame.new(8+(math.random()-0.5)*4,2.6,29.4+(math.random()-0.5)*4))
+              else parte.Anchored=false; parte.CFrame=CFrame.new(8+(math.random()-0.5)*4,2.6,29.4+(math.random()-0.5)*4) end
+              parte.AssemblyLinearVelocity=Vector3.zero; parte.AssemblyAngularVelocity=Vector3.zero
+            end
+          end
+        end
+      end
+    end
+  end
+end)
