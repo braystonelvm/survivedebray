@@ -1,4 +1,4 @@
--- REGISTRADOR DE ARRASTRE V1
+-- REGISTRADOR DE ARRASTRE V2
 -- Espia como cosecha lincoln a mano: remotos FireServer/InvokeServer,
 -- eventos DragDetector de zanahorias cercanas, cambios OnShelf y posicion.
 -- Solo registra, no mueve nada. Botones COPIAR DATOS y LIMPIAR.
@@ -37,7 +37,7 @@ titulo.BackgroundColor3 = Color3.fromRGB(160, 60, 180)
 titulo.TextColor3 = Color3.new(1, 1, 1)
 titulo.Font = Enum.Font.GothamBold
 titulo.TextSize = 15
-titulo.Text = "🕵️ REGISTRADOR DE ARRASTRE V1 - cosecha una a mano"
+titulo.Text = "🕵️ REGISTRADOR DE ARRASTRE V2 - cosecha una a mano"
 titulo.Parent = frame
 
 local caja = Instance.new("TextBox")
@@ -51,13 +51,13 @@ caja.TextXAlignment = Enum.TextXAlignment.Left
 caja.TextYAlignment = Enum.TextYAlignment.Top
 caja.MultiLine = true
 caja.ClearTextOnFocus = false
-caja.TextEditable = false
+caja.TextEditable = true -- seleccionable para copiar manual (Ctrl+A, Ctrl+C)
 caja.Text = ""
 caja.Parent = frame
 
 local function refrescar()
-	local desde = math.max(1, #lineas - 120)
-	caja.Text = table.concat(lineas, "\n", desde, #lineas)
+	-- log completo en la caja, seleccionable para copiar a mano
+	caja.Text = table.concat(lineas, "\n")
 end
 
 local function log(msg)
@@ -81,13 +81,30 @@ local function boton(texto, x, color, fn)
 	return b
 end
 
-boton("📋 COPIAR DATOS", 0, Color3.fromRGB(40, 140, 70), function()
+local btnCopiar = boton("📋 COPIAR DATOS", 0, Color3.fromRGB(40, 140, 70), function() end)
+btnCopiar.MouseButton1Click:Connect(function()
 	local texto = "=== REGISTRO ARRASTRE " .. hora() .. " ===\n"
 		.. "Jugador: " .. lp.Name .. "\n"
 		.. table.concat(lineas, "\n")
 		.. "\n=== FIN, copia y pasame esto ==="
-	if setclipboard then setclipboard(texto) end
-	log("📋 Copiado al portapapeles (" .. #lineas .. " lineas)")
+	caja.Text = texto -- queda el log completo seleccionable en pantalla
+	local copio, como, err = false, nil, nil
+	for _, nombre in ipairs({"setclipboard", "toclipboard", "writeclipboard"}) do
+		local fn = (getgenv and getgenv()[nombre]) or _G[nombre]
+		if type(fn) == "function" then
+			local ok, e = pcall(fn, texto)
+			if ok then copio, como = true, nombre break else err = tostring(e) end
+		end
+	end
+	if copio then
+		btnCopiar.Text = "✅ COPIADO (" .. #lineas .. " líneas)"
+		log("📋 COPIADO con " .. como .. " (" .. #lineas .. " líneas, " .. #texto .. " caracteres)")
+	else
+		btnCopiar.Text = "❌ NO COPIÓ - copia manual"
+		log("❌ No se pudo copiar al portapapeles" .. (err and (": " .. err) or " (sin función de portapapeles)"))
+		log("👉 Copia manual: clic en la caja, Ctrl+A y Ctrl+C. El log completo ya está en la caja.")
+	end
+	task.delay(3, function() btnCopiar.Text = "📋 COPIAR DATOS" end)
 end)
 
 -- bolita circular HUD + minimizar (como todos los scripts de lincoln)
