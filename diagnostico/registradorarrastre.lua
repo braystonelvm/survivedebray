@@ -90,6 +90,39 @@ boton("📋 COPIAR DATOS", 0, Color3.fromRGB(40, 140, 70), function()
 	log("📋 Copiado al portapapeles (" .. #lineas .. " lineas)")
 end)
 
+-- bolita circular HUD + minimizar (como todos los scripts de lincoln)
+local bolita = Instance.new("TextButton")
+bolita.Name = "BolitaHUD"
+bolita.Size = UDim2.new(0, 56, 0, 56)
+bolita.Position = UDim2.new(0, 20, 0, 500)
+bolita.BackgroundColor3 = Color3.fromRGB(160, 60, 180)
+bolita.TextColor3 = Color3.new(1, 1, 1)
+bolita.Font = Enum.Font.GothamBold
+bolita.TextSize = 22
+bolita.Text = "🕵️"
+bolita.Active = true
+bolita.Draggable = true
+bolita.Parent = gui
+local esquina = Instance.new("UICorner")
+esquina.CornerRadius = UDim.new(1, 0)
+esquina.Parent = bolita
+bolita.MouseButton1Click:Connect(function()
+	frame.Visible = not frame.Visible
+end)
+
+local minimizar = Instance.new("TextButton")
+minimizar.Size = UDim2.new(0, 34, 0, 30)
+minimizar.Position = UDim2.new(1, -34, 0, 0)
+minimizar.BackgroundColor3 = Color3.fromRGB(70, 70, 90)
+minimizar.TextColor3 = Color3.new(1, 1, 1)
+minimizar.Font = Enum.Font.GothamBold
+minimizar.TextSize = 16
+minimizar.Text = "—"
+minimizar.Parent = frame
+minimizar.MouseButton1Click:Connect(function()
+	frame.Visible = false
+end)
+
 boton("🧹 LIMPIAR", 0.5, Color3.fromRGB(90, 90, 110), function()
 	lineas = {}
 	refrescar()
