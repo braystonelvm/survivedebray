@@ -1,9 +1,10 @@
+local Fluent=loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
 local Players=game:GetService("Players"); local Stats=game:GetService("Stats"); local RunService=game:GetService("RunService")
 local lp=Players.LocalPlayer; local lineas={}
-local gui=Instance.new("ScreenGui"); gui.Name="RegistradorLag"; gui.ResetOnSpawn=false; gui.Parent=lp.PlayerGui
-local caja=Instance.new("TextBox"); caja.Size=UDim2.new(0,460,0,300); caja.Position=UDim2.new(0,10,0,60); caja.TextWrapped=true; caja.TextXAlignment=Enum.TextXAlignment.Left; caja.TextYAlignment=Enum.TextYAlignment.Top; caja.Font=Enum.Font.Code; caja.TextSize=12; caja.TextColor3=Color3.fromRGB(200,255,200); caja.BackgroundColor3=Color3.fromRGB(15,15,20); caja.Parent=gui
-local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); caja.Text=table.concat(lineas,"\n") end
-local function btn(t,x,f) local b=Instance.new("TextButton"); b.Size=UDim2.new(0,150,0,36); b.Position=UDim2.new(0,x,0,365); b.Text=t; b.Font=Enum.Font.GothamBold; b.TextColor3=Color3.new(1,1,1); b.BackgroundColor3=Color3.fromRGB(60,60,90); b.Parent=gui; b.MouseButton1Click:Connect(f) end
+local Window=Fluent:CreateWindow({Title="REGISTRADOR DE LAG",SubTitle="Analiza que da lag, no borra nada",TabWidth=140,Size=UDim2.fromOffset(560,460),Acrylic=false,Theme="Darker",MinimizeKey=Enum.KeyCode.RightControl})
+local Tab=Window:AddTab({Title="Lag",Icon="activity"})
+local parrafo=Tab:AddParagraph({Title="Registro",Content="Pulsa ANALIZAR LAG cuando sientas lag."})
+local function log(m) table.insert(lineas,os.date("%H:%M:%S").." "..m); parrafo:SetDesc(table.concat(lineas,"\n")) end
 local function analizar()
   log("=== ANALISIS LAG ===")
   local frames=0; local t0=tick(); local conn=RunService.RenderStepped:Connect(function() frames=frames+1 end); task.wait(3); conn:Disconnect()
@@ -27,6 +28,6 @@ local function analizar()
   local tiles=workspace.Map and workspace.Map:FindFirstChild("Tiles"); if tiles then log("Tiles del mapa: "..#tiles:GetChildren()) end
   log("=== FIN, copia y pasame esto ===")
 end
-btn("ANALIZAR LAG",10,function() task.spawn(analizar) end)
-btn("COPIAR DATOS",170,function() if setclipboard then setclipboard(table.concat(lineas,"\n")) end end)
+Tab:AddButton({Title="ANALIZAR LAG",Callback=function() task.spawn(analizar) end})
+Tab:AddButton({Title="COPIAR DATOS",Callback=function() if setclipboard then setclipboard(table.concat(lineas,"\n")) end end})
 log("Registrador de lag listo. Usalo cuando sientas lag y tambien sin lag para comparar.")
