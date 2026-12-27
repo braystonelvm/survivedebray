@@ -9,7 +9,12 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local CoreGui = game:GetService("CoreGui")
+local Lighting = game:GetService("Lighting")
+local HttpService = game:GetService("HttpService")
 local lp = Players.LocalPlayer
+getgenv().SpiderRutinaGen=(getgenv().SpiderRutinaGen or 0)+1
+local MiGen=getgenv().SpiderRutinaGen
+local function vivo() return getgenv().SpiderRutinaGen==MiGen end
 
 local BaseCenter = Vector3.new(0, 0, 0)
 -- Coordenada exacta de entrega registrada en la auditoría de ZHUB
@@ -25,6 +30,7 @@ local Config = {
     VehicleSpeed = 115,
     RoadMaxHalfWidth = 12,
     ScrapSearchRadius = 450,
+    MaxMapRadius = 1550, -- faltaba: comparar contra nil rompia Auto-Pistas
     CrushOvershoot = 16,
 
     -- Teletransporte ZHUB Puro (CFrame instantáneo directo a base)
@@ -659,7 +665,7 @@ end)
 -- ==============================================================================
 
 local Window = Fluent:CreateWindow({
-    Title = "SCRAP CRUSHER V5.1 | ZHUB ENGINE",
+    Title = "SCRAP CRUSHER V6 RUTINA | ZHUB ENGINE",
     SubTitle = "Teletransporte CFrame Directo (Alcance 8-12m)",
     TabWidth = 155,
     Size = UDim2.fromOffset(610, 520),
@@ -835,8 +841,699 @@ end)
 
 Window:SelectTab(1)
 
+-- =============================================================================
+-- RUTINA V6 (agregado sin quitar funciones): amanecer comer -> gasolina si bajo
+-- -> bolitas militar -> pistas; noche volver base; desatasco Triple Pivot y
+-- rescate/reparacion copiados de defensanocturna.lua (codigo principal).
+-- Todo con cache: gasolineras/pistas/etiquetas HUD se escanean una vez.
+-- =============================================================================
+lineasGas = lineasGas or {}
+local lineasRutina = {}
+local function logR(m)
+    local linea = os.date("%H:%M:%S") .. " " .. tostring(m)
+    table.insert(lineasRutina, linea)
+    if #lineasRutina > 400 then table.remove(lineasRutina, 1) end
+    print("[SpiderRutina] " .. tostring(m))
+end
+local Rutina = {
+    Activa = false, Ocupada = false, Emergencia = false, VolviendoBase = false,
+    UltimoCoche = nil, UltimoAsiento = nil, Fase = "esperando amanecer",
+    TanqueBajoPct = 50, SegundosAntesNoche = 30,
+}
+local CachePumps = {}
+local function registrarGasolineras(soloNuevas)
+    local tiles = workspace.Map and workspace.Map:FindFirstChild("Tiles")
+    if not tiles then logR("Sin workspace.Map.Tiles, no registro gasolineras") return 0 end
+    local nuevas = 0
+    for _, tile in ipairs(tiles:GetChildren()) do
+        if tile.Name == "Gas Station" or tile:GetAttribute("TileType") == "Gas Station" then
+            for _, d in ipairs(tile:GetDescendants()) do
+                if d:IsA("ProximityPrompt") and d.ObjectText == "Gas Pump" then
+                    local parte = d.Parent:IsA("BasePart") and d.Parent or d.Parent:FindFirstChildWhichIsA("BasePart", true)
+                    if parte then
+                        local ya = false
+                        for _, e in ipairs(CachePumps) do if (e.pos - parte.Position).Magnitude < 1 then ya = true break end end
+                        if not ya then
+                            table.insert(CachePumps, {prompt = d, pos = parte.Position})
+                            nuevas = nuevas + 1
+                            logR("Gasolinera registrada en " .. tostring(parte.Position))
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if not soloNuevas or nuevas > 0 then logR("Gasolineras en cache: " .. #CachePumps) end
+    return nuevas
+end
+registrarGasolineras(false)
+
+local function flat(a, b) return (Vector3.new(a.X,0,a.Z) - Vector3.new(b.X,0,b.Z)).Magnitude end
+local function contarZombies(pos, radio)
+    local n = 0
+    local folder = workspace:FindFirstChild("Characters") or workspace
+    for _, ent in ipairs(folder:GetChildren()) do
+        if ent:IsA("Model") and ent ~= lp.Character and not Players:GetPlayerFromCharacter(ent) then
+            local e = ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart
+            local h = ent:FindFirstChildOfClass("Humanoid")
+            if e and (not h or h.Health > 0) and flat(e.Position, pos) <= radio then n = n + 1 end
+        end
+    end
+    return n
+end
+
+-- Tiempo dia/noche copiado de defensanocturna: atributo Night, si no ClockTime.
+local EtiquetasHUD = nil
+local function esDeNoche()
+    local n = workspace:GetAttribute("Night")
+    if n == nil then n = (Lighting.ClockTime >= 18.0 or Lighting.ClockTime <= 6.0) end
+    return n == true
+end
+local function segundosParaNoche()
+    -- Etiquetas del HUD cacheadas (escanear PlayerGui seguido daria lag)
+    if not EtiquetasHUD then
+        EtiquetasHUD = {}
+        local pg = lp:FindFirstChild("PlayerGui")
+        if pg then for _, l in ipairs(pg:GetDescendants()) do if l:IsA("TextLabel") then table.insert(EtiquetasHUD, l) end end end
+    end
+    local mejor = nil
+    for _, lbl in ipairs(EtiquetasHUD) do
+        if lbl.Parent and lbl.Visible then
+            local txt = lbl.Text:lower()
+            local m, s = txt:match("(%d+):(%d+)")
+            if m and s and not txt:find("revivir") and not txt:find("espera") and not txt:find("survived") then
+                local secs = tonumber(m) * 60 + tonumber(s)
+                if secs > 0 and (not mejor or secs < mejor) then mejor = secs end
+            end
+        end
+    end
+    return mejor
+end
+
+-- Salud del coche (copiado de defensanocturna getTruckHealth, resumido)
+local function saludCoche(truck)
+    if not truck then return 1 end
+    if truck:GetAttribute("Dead") == true then return 0 end
+    local config = truck:FindFirstChild("Configuration", true) or truck:FindFirstChild("Config", true)
+    if config then
+        local h = config:GetAttribute("Health") or config:GetAttribute("HP")
+        local mh = config:GetAttribute("MaxHealth") or config:GetAttribute("MaxHP") or 2500
+        if type(h) == "number" then return h / math.max(mh, 1) end
+        local v = config:FindFirstChild("Health") or config:FindFirstChild("HP")
+        if v and v:IsA("ValueBase") then return v.Value / math.max(mh, 1) end
+    end
+    local h = truck:GetAttribute("Health") or truck:GetAttribute("HP")
+    if type(h) == "number" then return h / math.max(truck:GetAttribute("MaxHealth") or 2500, 1) end
+    return 1
+end
+
+-- Desatasco coche: Triple Pivot copiado de defensanocturna executeTriplePivot
+local function triplePivot(car, seat)
+    if not car or not seat then return end
+    logR("Desatasco Triple Pivot")
+    local function cero()
+        for _, p in ipairs(car:GetDescendants()) do
+            if p:IsA("BasePart") then p.AssemblyLinearVelocity = Vector3.zero p.AssemblyAngularVelocity = Vector3.zero end
+        end
+    end
+    local cf = car:GetPivot()
+    local look = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+    if look.Magnitude < 0.1 then look = Vector3.new(0,0,1) else look = look.Unit end
+    local p1 = cf.Position + Vector3.new(0,4,0) - look * 4
+    car:PivotTo(CFrame.lookAt(p1, p1 + look)); cero(); task.wait(0.1)
+    local p2 = car:GetPivot().Position + Vector3.new(0,4.5,0)
+    car:PivotTo(CFrame.lookAt(p2, p2 + look)); cero(); task.wait(0.1)
+    local p3 = car:GetPivot().Position + Vector3.new(0,5,0)
+    car:PivotTo(CFrame.lookAt(p3, p3 + look)); cero()
+end
+local function llantasIntactas(car, seat)
+    for _, part in ipairs(car:GetDescendants()) do
+        if part:IsA("BasePart") then
+            local n = part.Name:lower()
+            if (n:find("wheel") or n:find("tire") or n:find("rueda") or n:find("llanta")) and (part.Position - seat.Position).Magnitude > 30 then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+-- Caminar a pie con escapes y evasión de zombies (repulsión de defensanocturna),
+-- sin tocar WalkSpeed/salto. Con fecha limite para no quedarse pegado.
+local function caminarA(destino, limiteSeg)
+    local _, root, hum = getCharacterParts()
+    if not root or not hum then return false end
+    local fin = tick() + (limiteSeg or 60)
+    local Pathfinding = game:GetService("PathfindingService")
+    local nivel = 0
+    while flat(root.Position, destino) > 5 and tick() < fin and not Rutina.Emergencia and vivo() do
+        local path = Pathfinding:CreatePath({AgentRadius=2, AgentHeight=5, AgentCanJump=true, WaypointSpacing=4})
+        local ok = pcall(function() path:ComputeAsync(root.Position, destino) end)
+        local puntos = (ok and path.Status == Enum.PathStatus.Success) and path:GetWaypoints() or {{Position = destino}}
+        local trabado = false
+        for _, wp in ipairs(puntos) do
+            if tick() >= fin or Rutina.Emergencia then break end
+            if wp.Position.Y - root.Position.Y > 3.5 then
+                local meta = wp.Position + Vector3.new(0,3,0)
+                local desde = root.Position
+                for paso = 1, 20 do root.CFrame = CFrame.new(desde:Lerp(meta, paso/20)) task.wait(0.05) end
+            end
+            hum:MoveTo(wp.Position)
+            local ultima, avance, t = 999, tick(), tick()
+            while flat(root.Position, wp.Position) > 3 and tick() - t < 8 and tick() < fin and not Rutina.Emergencia do
+                local dist = flat(root.Position, wp.Position)
+                if dist < ultima - 1 then ultima = dist avance = tick() end
+                if tick() - avance > 1.2 then
+                    nivel = nivel + 1
+                    local dir = destino - root.Position; dir = Vector3.new(dir.X,0,dir.Z)
+                    dir = dir.Magnitude > 0.1 and dir.Unit or Vector3.new(0,0,1)
+                    local lado = Vector3.new(-dir.Z, 0, dir.X)
+                    logR("Trabado a pie, escape " .. nivel)
+                    if nivel == 1 then
+                        hum.Jump = true task.wait(0.35) hum.Jump = true
+                        hum:MoveTo(root.Position + lado * 10) task.wait(0.8)
+                        hum.Jump = true hum:MoveTo(root.Position - lado * 10) task.wait(0.8)
+                    elseif nivel == 2 then
+                        for _ = 1, 6 do hum.Jump = true hum:MoveTo(root.Position + dir * 8) task.wait(0.45) end
+                    elseif nivel == 3 then
+                        root.AssemblyLinearVelocity = dir * 25 + Vector3.new(0,45,0) task.wait(1)
+                    else
+                        for _ = 1, 25 do root.CFrame = CFrame.new(root.Position + Vector3.new(0,0.9,0) + dir * 0.5) task.wait(0.05) end
+                        for _ = 1, 25 do root.CFrame = CFrame.new(root.Position + dir * 1.4) task.wait(0.05) end
+                        nivel = 0
+                    end
+                    trabado = true break
+                end
+                local avoid = Vector3.zero
+                local folder = workspace:FindFirstChild("Characters") or workspace
+                for _, ent in ipairs(folder:GetChildren()) do
+                    if ent:IsA("Model") and ent ~= lp.Character and not Players:GetPlayerFromCharacter(ent) then
+                        local e = ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart
+                        if e then
+                            local off = root.Position - e.Position
+                            local d = off.Magnitude
+                            if d <= 14 and d > 0.5 then avoid = avoid + (Vector3.new(off.X,0,off.Z).Unit * (15 - d) * 1.8) end
+                        end
+                    end
+                end
+                if avoid.Magnitude > 0 then
+                    local h = wp.Position - root.Position
+                    local run = (Vector3.new(h.X,0,h.Z).Unit + avoid).Unit
+                    hum:MoveTo(root.Position + run * 10)
+                end
+                task.wait(0.15)
+            end
+            if trabado then break end
+        end
+    end
+    local llego = flat(root.Position, destino) <= 8
+    logR("Caminar a " .. tostring(destino) .. ": " .. (llego and "llegue" or "NO llegue"))
+    return llego
+end
+
+local function reconocerCoche()
+    local truck, seat = getCurrentVehicle()
+    if truck and seat then Rutina.UltimoCoche, Rutina.UltimoAsiento = truck, seat return truck, seat end
+    if Rutina.UltimoCoche and Rutina.UltimoCoche.Parent then
+        local s = Rutina.UltimoCoche:FindFirstChild("DriveSeat") or Rutina.UltimoCoche:FindFirstChildWhichIsA("VehicleSeat", true)
+        if s then Rutina.UltimoAsiento = s return Rutina.UltimoCoche, s end
+    end
+    local _, root = getCharacterParts()
+    if not root then return nil, nil end
+    local container = workspace:FindFirstChild("Structures") or workspace
+    local mejor, mejorSeat, menor = nil, nil, 200
+    for _, model in ipairs(container:GetChildren()) do
+        if model:IsA("Model") then
+            local s = model:FindFirstChild("DriveSeat") or model:FindFirstChildWhichIsA("VehicleSeat")
+            if s and flat(s.Position, root.Position) < menor then
+                menor = flat(s.Position, root.Position) mejor, mejorSeat = model, s
+            end
+        end
+    end
+    if mejor then Rutina.UltimoCoche, Rutina.UltimoAsiento = mejor, mejorSeat end
+    return mejor, mejorSeat
+end
+
+-- Rescate/reparación copiado de defensanocturna executeGroundRescue:
+-- sale/esquiva zombies, si Dead dispara prompt de reparación, se sienta.
+local function rescatarYReparar()
+    local char, root, hum = getCharacterParts()
+    if not root or not hum or hum.Health <= 0 then return false end
+    local car, seat = reconocerCoche()
+    if not car or not seat then logR("Rescate: no encuentro mi coche") return false end
+    if hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and saludCoche(car) > 0 then return true end
+    if hum.SeatPart then hum.Jump = true task.wait(1) end
+    logR("Rescate: voy a mi coche, salud " .. math.floor(saludCoche(car) * 100) .. "%")
+    local fin = tick() + 30
+    local ultimoSalto, saltos, ventana = 0, 0, tick()
+    while tick() < fin and not Rutina.Emergencia and vivo() do
+        if hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and saludCoche(car) > 0 then break end
+        local hood = (seat.CFrame * CFrame.new(0, 0, -6.5)).Position
+        if flat(root.Position, hood) <= 6.5 then
+            if car:GetAttribute("Dead") == true or saludCoche(car) <= 0 then
+                for _, p in ipairs(car:GetDescendants()) do
+                    if p:IsA("ProximityPrompt") and fireproximityprompt then
+                        local hold = p.HoldDuration p.HoldDuration = 0
+                        pcall(function() fireproximityprompt(p, 0) end)
+                        p.HoldDuration = hold
+                    end
+                end
+                logR("Rescate: prompt de reparacion disparado")
+                task.wait(0.5)
+            end
+            local sitP = seat:FindFirstChild("SitPrompt") or seat:FindFirstChildOfClass("ProximityPrompt")
+            if sitP and fireproximityprompt then pcall(function() fireproximityprompt(sitP, 0) end) end
+            hum:ChangeState(Enum.HumanoidStateType.Seated)
+            pcall(function() seat:Sit(hum) end)
+            task.wait(0.5)
+            if hum.SeatPart then break end
+        else
+            local diff = hood - root.Position
+            local horiz = Vector3.new(diff.X, 0, diff.Z)
+            local avoid = Vector3.zero
+            local folder = workspace:FindFirstChild("Characters") or workspace
+            for _, ent in ipairs(folder:GetChildren()) do
+                if ent:IsA("Model") and ent ~= char and not Players:GetPlayerFromCharacter(ent) then
+                    local e = ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart
+                    if e then
+                        local off = root.Position - e.Position
+                        local d = off.Magnitude
+                        if d <= 14 and d > 0.5 then avoid = avoid + (Vector3.new(off.X,0,off.Z).Unit * (15 - d) * 1.8) end
+                    end
+                end
+            end
+            local run = (horiz.Unit + avoid).Unit
+            hum:MoveTo(root.Position + run * 10) -- sin tocar velocidad del personaje
+            local now = tick()
+            if saltos >= 3 then
+                if now - ultimoSalto >= 1.0 then saltos = 0 ventana = now end
+            elseif now - ultimoSalto >= 0.40 then
+                hum.Jump = true ultimoSalto = now saltos = saltos + 1
+            end
+            task.wait(0.15)
+        end
+    end
+    local ok = hum.SeatPart and hum.SeatPart:IsA("VehicleSeat")
+    logR("Rescate: " .. (ok and "sentado de nuevo" or "NO logre sentarme"))
+    return ok == true
+end
+
+-- Manejar el coche a un punto (misma velocidad de Auto-Pistas, sin bajarla)
+local function manejarA(destino, limiteSeg, tolerancia)
+    local _, root, hum = getCharacterParts()
+    if not root or not hum or not hum.SeatPart then
+        if not rescatarYReparar() then return false end
+        _, root, hum = getCharacterParts()
+        if not root or not hum.SeatPart then return false end
+    end
+    local car, seat = reconocerCoche()
+    local fin = tick() + (limiteSeg or 120)
+    local ultimaPos, ultimoAvance, desatascos = root.Position, tick(), 0
+    while flat(root.Position, destino) > (tolerancia or 18) and tick() < fin and not Rutina.Emergencia and vivo() do
+        if saludCoche(car) <= 0 then
+            logR("Coche destruido manejando: rescato/reparo")
+            if not rescatarYReparar() then return false end
+            _, root, hum = getCharacterParts()
+            if not root then return false end
+            ultimaPos, ultimoAvance = root.Position, tick()
+        end
+        local diff = destino - root.Position
+        local dir = Vector3.new(diff.X, 0, diff.Z).Unit
+        root.AssemblyLinearVelocity = Vector3.new(dir.X * Config.VehicleSpeed, root.AssemblyLinearVelocity.Y, dir.Z * Config.VehicleSpeed)
+        if flat(root.Position, ultimaPos) >= 2 then
+            ultimaPos, ultimoAvance = root.Position, tick()
+        elseif tick() - ultimoAvance >= 3.5 then
+            desatascos = desatascos + 1
+            if desatascos > 2 then logR("Punto imposible tras desatascar, lo salto: " .. tostring(destino)) return false end
+            if llantasIntactas(car, seat) then triplePivot(car, seat) else logR("Llanta desplazada: no desatasco") return false end
+            ultimaPos, ultimoAvance = root.Position, tick()
+        end
+        task.wait(0.1)
+    end
+    applyBrake(0.5)
+    local llego = flat(root.Position, destino) <= (tolerancia or 18) + 10
+    logR("Manejar a " .. tostring(destino) .. ": " .. (llego and "llegue" or "NO llegue"))
+    return llego
+end
+
+local function llenarEnGasolinera(entrada)
+    local _, root, hum = getCharacterParts()
+    if not root or not hum then return false end
+    local zombies = contarZombies(entrada.pos, 40)
+    logR("Gasolinera " .. tostring(entrada.pos) .. ": zombies cerca=" .. zombies)
+    if zombies > 8 then logR("Mas de 8 zombies, NO bajo por gasolina") return false end
+    local autoAntes = Config.AutoFarmRoads
+    Config.AutoFarmRoads = false
+    FuelState.IsRefueling = true
+    local car, seat = reconocerCoche()
+    if hum.SeatPart then hum.Jump = true task.wait(1) end
+    local llego = caminarA(entrada.pos + Vector3.new(0,0,5), 60)
+    if llego and entrada.prompt.Enabled and fireproximityprompt then
+        local hold = entrada.prompt.HoldDuration
+        entrada.prompt.HoldDuration = 0
+        fireproximityprompt(entrada.prompt, 0)
+        task.wait(0.5)
+        entrada.prompt.HoldDuration = hold
+        logR("Gasolina sacada (prompt instantaneo)")
+    end
+    task.wait(2)
+    logR("Echada al auto: " .. tostring(refuelTruckFromNearbyCan()))
+    if seat then
+        caminarA(seat.Position, 60)
+        pcall(function() seat:Sit(hum) end)
+        task.wait(1)
+    end
+    FuelState.IsRefueling = false
+    Config.AutoFarmRoads = autoAntes
+    return llego
+end
+
+-- Bolitas editables (de caminataeditable): base -> militar vuelta -> salida
+local Bolitas, BolitaInst = {}, {}
+local CarpetaBolitas = workspace:FindFirstChild("SpiderRutinaBolitas")
+if not CarpetaBolitas then
+    CarpetaBolitas = Instance.new("Folder") CarpetaBolitas.Name = "SpiderRutinaBolitas" CarpetaBolitas.Parent = workspace
+end
+local MostrarBolitas, EditandoBolitas, Arrastrando, AlturaArrastre = true, false, nil, 0
+local function crearBolita(pos, i)
+    local m = Instance.new("Part")
+    m.Name = "Bolita_" .. i m.Shape = Enum.PartType.Ball m.Size = Vector3.new(1.8,1.8,1.8)
+    m.Material = Enum.Material.Neon m.Color = i == 1 and Color3.fromRGB(0,255,120) or Color3.fromRGB(255,220,0)
+    m.Anchored = true m.CanCollide = false m.CanTouch = false m.CanQuery = true m.CastShadow = false
+    m.Position = pos - Vector3.new(0,1.4,0) m.Transparency = MostrarBolitas and 0 or 1
+    m.Parent = CarpetaBolitas
+    BolitaInst[i] = m
+end
+local function redibujarBolitas()
+    CarpetaBolitas:ClearAllChildren() table.clear(BolitaInst)
+    for i, pos in ipairs(Bolitas) do crearBolita(pos, i) end
+end
+
+local function rutinaManana()
+    if Rutina.Ocupada or Rutina.Emergencia then return end
+    Rutina.Ocupada = true
+    local ok, err = pcall(function()
+        local _, root, hum = getCharacterParts()
+        if not root or not hum then return end
+        Rutina.Fase = "amanecer: comer"
+        logR("=== RUTINA MANANA: comer zanahorias sureste ===")
+        reconocerCoche()
+        if hum.SeatPart then hum.Jump = true task.wait(1) end
+        local inicio = tick()
+        local _, hambre = getPlayerStats()
+        logR("Hambre al empezar: " .. hambre .. "%")
+        -- Zanahorias del sureste de la base (x>0,z>0), escaneo una vez a 40 de la esquina
+        local esquinaSE = Vector3.new(40, 3, 40)
+        local candidatas = {}
+        local dropped = workspace:FindFirstChild("DroppedItems")
+        if dropped then
+            for _, item in ipairs(dropped:GetChildren()) do
+                if item.Name:lower():find("carrot") then
+                    local part = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
+                    if part and flat(part.Position, esquinaSE) <= 60 then table.insert(candidatas, part.Position) end
+                end
+            end
+        end
+        table.sort(candidatas, function(a,b) return flat(a, root.Position) < flat(b, root.Position) end)
+        logR("Zanahorias sureste encontradas: " .. #candidatas)
+        if #candidatas > 0 then caminarA(candidatas[1], 15) else caminarA(esquinaSE, 15) end
+        local radioAntes = Config.EatScanRadius
+        Config.EatScanRadius = 40
+        while tick() - inicio < 20 and not Rutina.Emergencia do
+            local _, h = getPlayerStats()
+            if h >= 90 then break end
+            eatGroundFood(false)
+            task.wait(0.95)
+        end
+        Config.EatScanRadius = radioAntes
+        local _, hambre2 = getPlayerStats()
+        logR("Comer terminado en " .. math.floor(tick()-inicio) .. "s, hambre " .. hambre2 .. "%")
+        Rutina.Fase = "volver a mi coche"
+        rescatarYReparar()
+        -- Tanque bajo: gasolinera mas cercana antes de la militar
+        local car = reconocerCoche()
+        local _, _, pct = getTruckFuel(car)
+        logR("Tanque: " .. pct .. "%")
+        if pct <= Rutina.TanqueBajoPct and #CachePumps > 0 then
+            Rutina.Fase = "llenar gasolina antes de militar"
+            local _, r2 = getCharacterParts()
+            local mejor, menor = nil, math.huge
+            for _, e in ipairs(CachePumps) do
+                if e.prompt.Enabled and flat(e.pos, r2.Position) < menor then menor = flat(e.pos, r2.Position) mejor = e end
+            end
+            if mejor then
+                logR("Tanque bajo: voy a gasolinera cercana " .. tostring(mejor.pos))
+                manejarA(mejor.pos, 180, 35)
+                llenarEnGasolinera(mejor)
+            end
+        end
+        -- Ruta de bolitas y luego pistas
+        if #Bolitas > 0 then
+            Rutina.Fase = "ruta bolitas militar"
+            logR("Ruta bolitas: " .. #Bolitas .. " puntos")
+            for i, pos in ipairs(Bolitas) do
+                if Rutina.Emergencia or Rutina.VolviendoBase then break end
+                logR("Bolita " .. i .. "/" .. #Bolitas)
+                manejarA(pos, 180, 18)
+            end
+        else
+            logR("Sin bolitas: directo a pistas (agrega puntos en pestana Rutina)")
+        end
+        if not Rutina.Emergencia and not Rutina.VolviendoBase then
+            Rutina.Fase = "destrozo por pistas"
+            Config.AutoFarmRoads = true
+            logR("=== Destrozo por pistas activado ===")
+        end
+    end)
+    if not ok then logR("ERROR rutina manana: " .. tostring(err)) end
+    Rutina.Ocupada = false
+end
+
+local function volverABase()
+    if Rutina.VolviendoBase then return end
+    Rutina.VolviendoBase = true
+    Rutina.Fase = "volviendo a base por pista"
+    Config.AutoFarmRoads = false
+    logR("=== Volviendo a base por la pista (ruta optima de nodos en cache) ===")
+    task.spawn(function()
+        local ok, err = pcall(function()
+            for _ = 1, 12 do
+                if Rutina.Emergencia then break end
+                local _, root = getCharacterParts()
+                if not root or flat(root.Position, BaseCenter) <= 60 then break end
+                local dir = BaseCenter - root.Position
+                dir = Vector3.new(dir.X,0,dir.Z).Unit
+                local cadena = buildForwardRoadChain(root.Position, dir, true)
+                if #cadena == 0 then
+                    logR("Sin cadena de pista: manejo directo a base")
+                    manejarA(Vector3.new(0,3,0), 180, 40)
+                    break
+                end
+                for _, nodo in ipairs(cadena) do
+                    if Rutina.Emergencia then break end
+                    manejarA(nodo.Pos, 90, 18)
+                end
+            end
+            local _, root = getCharacterParts()
+            if root and flat(root.Position, BaseCenter) > 60 and not Rutina.Emergencia then
+                manejarA(Vector3.new(0,3,0), 180, 40)
+            end
+            applyBrake(1)
+            logR("En base. Fase: " .. Rutina.Fase)
+        end)
+        if not ok then logR("ERROR volver base: " .. tostring(err)) end
+        Rutina.VolviendoBase = false
+    end)
+end
+
+-- Pestaña Rutina + logger + emergencia
+local TabRutina = Window:AddTab({ Title = "Rutina", Icon = "sunrise" })
+TabRutina:AddToggle("RutinaToggle", {
+    Title = "🌅 Rutina automatica (amanecer/noche)",
+    Default = true,
+    Callback = function(v) Rutina.Activa = v logR("Rutina automatica: " .. tostring(v)) end
+})
+Rutina.Activa = true
+TabRutina:AddButton({ Title = "▶️ RUTINA MANANA AHORA", Callback = function() task.spawn(rutinaManana) end })
+TabRutina:AddButton({ Title = "🏠 VOLVER A BASE AHORA", Callback = function() volverABase() end })
+TabRutina:AddSection("Bolitas militar (base -> vuelta -> salida)")
+TabRutina:AddButton({
+    Title = "+ Agregar bolita aqui",
+    Callback = function()
+        local _, root = getCharacterParts()
+        if root then table.insert(Bolitas, root.Position) crearBolita(root.Position, #Bolitas) logR("Bolita " .. #Bolitas .. " en " .. tostring(root.Position)) end
+    end
+})
+TabRutina:AddToggle("EditarBolitasToggle", {
+    Title = "✏️ Editar bolitas (arrastrar, rueda sube/baja)",
+    Default = false,
+    Callback = function(v) EditandoBolitas = v Arrastrando = nil end
+})
+TabRutina:AddToggle("MostrarBolitasToggle", {
+    Title = "Mostrar bolitas",
+    Default = true,
+    Callback = function(v)
+        MostrarBolitas = v
+        for _, m in ipairs(BolitaInst) do if m and m.Parent then m.Transparency = v and 0 or 1 end end
+    end
+})
+TabRutina:AddButton({
+    Title = "Borrar bolitas",
+    Callback = function() table.clear(Bolitas) redibujarBolitas() logR("Bolitas borradas") end
+})
+TabRutina:AddButton({
+    Title = "📋 Exportar bolitas (copiar)",
+    Callback = function()
+        local datos = {}
+        for _, p in ipairs(Bolitas) do table.insert(datos, {p.X, p.Y, p.Z}) end
+        local txt = HttpService:JSONEncode(datos)
+        if setclipboard then setclipboard(txt) elseif toclipboard then toclipboard(txt) end
+        logR("Bolitas exportadas: " .. #Bolitas)
+    end
+})
+local Mouse = lp:GetMouse()
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp or not EditandoBolitas or not vivo() then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        for i, m in ipairs(BolitaInst) do
+            if Mouse.Target == m then Arrastrando = i AlturaArrastre = Bolitas[i].Y break end
+        end
+    end
+end)
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 and Arrastrando then
+        logR("Bolita " .. Arrastrando .. " movida a " .. tostring(Bolitas[Arrastrando]))
+        Arrastrando = nil
+    end
+end)
+UserInputService.InputChanged:Connect(function(input)
+    if not Arrastrando or not vivo() then return end
+    if input.UserInputType == Enum.UserInputType.MouseMovement and Mouse.Hit then
+        local p = Mouse.Hit.Position
+        Bolitas[Arrastrando] = Vector3.new(p.X, AlturaArrastre, p.Z)
+        if BolitaInst[Arrastrando] then BolitaInst[Arrastrando].Position = Bolitas[Arrastrando] - Vector3.new(0,1.4,0) end
+    elseif input.UserInputType == Enum.UserInputType.MouseWheel then
+        AlturaArrastre = AlturaArrastre + (input.Position.Z > 0 and 1 or -1)
+        local w = Bolitas[Arrastrando]
+        Bolitas[Arrastrando] = Vector3.new(w.X, AlturaArrastre, w.Z)
+        if BolitaInst[Arrastrando] then BolitaInst[Arrastrando].Position = Bolitas[Arrastrando] - Vector3.new(0,1.4,0) end
+    end
+end)
+
+-- Bolita HUD + minimizar + emergencia + logger copiar datos
+local GuiRutina = Instance.new("ScreenGui")
+GuiRutina.Name = "SpiderRutinaGuiV6" GuiRutina.ResetOnSpawn = false GuiRutina.Parent = GuiParent
+local PanelLog = Instance.new("Frame")
+PanelLog.Size = UDim2.new(0, 420, 0, 260) PanelLog.Position = UDim2.new(0.62, 0, 0.08, 0)
+PanelLog.BackgroundColor3 = Color3.fromRGB(18,20,28) PanelLog.Active = true PanelLog.Draggable = true
+PanelLog.Visible = false PanelLog.Parent = GuiRutina
+local TituloLog = Instance.new("TextLabel")
+TituloLog.Size = UDim2.new(1,-70,0,28) TituloLog.BackgroundTransparency = 1
+TituloLog.Text = "🕷️ SPIDER RUTINA V6 - REGISTRO" TituloLog.TextColor3 = Color3.new(1,1,1)
+TituloLog.Font = Enum.Font.GothamBold TituloLog.TextSize = 13 TituloLog.Parent = PanelLog
+local CajaLog = Instance.new("TextBox")
+CajaLog.Size = UDim2.new(1,-12,1,-76) CajaLog.Position = UDim2.new(0,6,0,32)
+CajaLog.MultiLine = true CajaLog.TextWrapped = false CajaLog.ClearTextOnFocus = false
+CajaLog.TextXAlignment = Enum.TextXAlignment.Left CajaLog.TextYAlignment = Enum.TextYAlignment.Top
+CajaLog.BackgroundColor3 = Color3.fromRGB(10,10,14) CajaLog.TextColor3 = Color3.fromRGB(180,255,190)
+CajaLog.Font = Enum.Font.Code CajaLog.TextSize = 11 CajaLog.Text = "" CajaLog.Parent = PanelLog
+local function botonPanel(texto, x, color)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0,130,0,34) b.Position = UDim2.new(0,x,1,-40)
+    b.BackgroundColor3 = color b.Text = texto b.TextColor3 = Color3.new(1,1,1)
+    b.Font = Enum.Font.GothamBold b.TextSize = 12 b.Parent = PanelLog
+    local c = Instance.new("UICorner") c.CornerRadius = UDim.new(0,8) c.Parent = b
+    return b
+end
+local BtnCopiar = botonPanel("📋 COPIAR DATOS", 6, Color3.fromRGB(30,110,180))
+local BtnEmergencia = botonPanel("🛑 EMERGENCIA", 144, Color3.fromRGB(180,25,35))
+local BtnMinimizar = botonPanel("— MINIMIZAR", 282, Color3.fromRGB(70,70,85))
+local function textoLogCompleto()
+    local partes = {"=== RUTINA ==="}
+    for _, l in ipairs(lineasRutina) do table.insert(partes, l) end
+    table.insert(partes, "=== GASOLINA ===")
+    for _, l in ipairs(lineasGas) do table.insert(partes, l) end
+    return table.concat(partes, "\n")
+end
+BtnCopiar.MouseButton1Click:Connect(function()
+    local txt = textoLogCompleto()
+    CajaLog.Text = txt
+    local ok = false
+    for _, f in ipairs({setclipboard, toclipboard, writeclipboard}) do
+        if f and pcall(f, txt) then ok = true break end
+    end
+    BtnCopiar.Text = ok and "✅ COPIADO" or "❌ COPIA MANUAL"
+    task.wait(2) BtnCopiar.Text = "📋 COPIAR DATOS"
+end)
+BtnEmergencia.MouseButton1Click:Connect(function()
+    Rutina.Emergencia = true
+    Config.AutoFarmRoads = false
+    applyBrake(1.5)
+    local _, root, hum = getCharacterParts()
+    if hum and root then hum:MoveTo(root.Position) end
+    logR("🛑 EMERGENCIA: todo detenido")
+    Fluent:Notify({Title = "🛑 EMERGENCIA", Content = "Rutina y pistas detenidas", Duration = 3})
+end)
+TabRutina:AddButton({
+    Title = "🛑 EMERGENCIA / reactivar rutina",
+    Callback = function()
+        if Rutina.Emergencia then Rutina.Emergencia = false logR("Rutina reactivada") else BtnEmergencia.MouseButton1Click:Fire() end
+    end
+})
+local BolitaHUD = Instance.new("TextButton")
+BolitaHUD.Size = UDim2.new(0,52,0,52) BolitaHUD.Position = UDim2.new(0.04,0,0.58,0)
+BolitaHUD.BackgroundColor3 = Color3.fromRGB(25,120,70) BolitaHUD.Text = "🕷️"
+BolitaHUD.TextSize = 24 BolitaHUD.Active = true BolitaHUD.Draggable = true BolitaHUD.Parent = GuiRutina
+local CornerHUD = Instance.new("UICorner") CornerHUD.CornerRadius = UDim.new(1,0) CornerHUD.Parent = BolitaHUD
+BolitaHUD.MouseButton1Click:Connect(function()
+    PanelLog.Visible = not PanelLog.Visible
+    if PanelLog.Visible then CajaLog.Text = textoLogCompleto() end
+end)
+BtnMinimizar.MouseButton1Click:Connect(function() PanelLog.Visible = false end)
+
+-- Vigilante amanecer/noche/coche destruido (1 chequeo por segundo, sin escaneos)
+task.spawn(function()
+    local eraNoche = esDeNoche()
+    local ciclos = 0
+    logR("Rutina V6 lista. Fase: " .. Rutina.Fase .. " | gasolineras cache=" .. #CachePumps .. " | nodos pista=" .. #RoadNodes)
+    while vivo() do
+        task.wait(1)
+        ciclos = ciclos + 1
+        if ciclos % 120 == 0 then registrarGasolineras(true) EtiquetasHUD = nil end
+        if Rutina.Activa and not Rutina.Emergencia then
+            local noche = esDeNoche()
+            if eraNoche and not noche then
+                logR("🌅 Amanecio")
+                task.spawn(rutinaManana)
+            end
+            eraNoche = noche
+            local car, seat = getCurrentVehicle()
+            if car then Rutina.UltimoCoche, Rutina.UltimoAsiento = car, seat end
+            if car and saludCoche(car) <= 0 and not Rutina.Ocupada then
+                logR("Coche destruido detectado: rescato/reparo")
+                Rutina.Ocupada = true
+                task.spawn(function() rescatarYReparar() Rutina.Ocupada = false end)
+            end
+            if not noche and not Rutina.VolviendoBase then
+                local secs = segundosParaNoche()
+                local _, root = getCharacterParts()
+                if secs and root then
+                    local distBase = flat(root.Position, BaseCenter)
+                    local tiempoVuelta = distBase / math.max(Config.VehicleSpeed * 0.65, 1) + 10
+                    local limite = math.max(Rutina.SegundosAntesNoche, tiempoVuelta)
+                    if secs <= limite and distBase > 80 then
+                        logR("Quedan " .. secs .. "s para la noche, vuelta estimada " .. math.floor(tiempoVuelta) .. "s: regreso")
+                        volverABase()
+                    end
+                end
+            end
+        end
+    end
+end)
+
 -- REMASTER GASOLINA: al pasar a 40 studs de una gasolinera, baja, saca gasolina, echa al auto y sigue manejando
-local lineasGas={}
+lineasGas=lineasGas or {}
+local function logGas(m) table.insert(lineasGas,os.date("%H:%M:%S").." "..m); print("[SpiderGasolina] "..m) end
 local visitadasGas={}
 local function caminarGas(destino)
   local _,root,hum=getCharacterParts(); if not root then return false end
@@ -877,13 +1574,13 @@ local function caminarGas(destino)
   return true
 end
 task.spawn(function()
-  local cachePumps={}; local tiles0=workspace.Map and workspace.Map:FindFirstChild("Tiles"); local total=0
-  if tiles0 then for _,tile in ipairs(tiles0:GetChildren()) do if tile.Name=="Gas Station" then total=total+1; logGas("Gasolinera registrada en "..tostring(tile:GetPivot().Position)); for _,d in ipairs(tile:GetDescendants()) do if d:IsA("ProximityPrompt") and d.ObjectText=="Gas Pump" then local parte=d.Parent:IsA("BasePart") and d.Parent or d.Parent:FindFirstChildWhichIsA("BasePart",true); if parte then table.insert(cachePumps,{prompt=d,pos=parte.Position}) end end end end end end
-  logGas("Spider gasolina listo: "..total.." gasolineras registradas, vigilando a 40 studs")
+  local cachePumps=CachePumps
+  logGas("Spider gasolina listo: "..#cachePumps.." gasolineras en cache, vigilando a 40 studs")
+  local ciclos=0
   while true do
-    task.wait(1)
+    task.wait(1); ciclos=ciclos+1
     local _,root,hum=getCharacterParts()
-    if root and hum and hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and not FuelState.IsRefueling then
+    if root and hum and hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and not FuelState.IsRefueling and not Rutina.Emergencia and not Rutina.VolviendoBase and not Rutina.Ocupada and vivo() then
       do
         for _,entrada in ipairs(cachePumps) do
           do
@@ -893,16 +1590,7 @@ task.spawn(function()
                 local pos=entrada.pos
                 local clave=pos and string.format("%.0f_%.0f",pos.X,pos.Z)
                 if pos and (pos-root.Position).Magnitude<=40 and not (visitadasGas[clave] and tick()-visitadasGas[clave]<180) then
-                  visitadasGas[clave]=tick(); FuelState.IsRefueling=true
-                  local autoAntes=Config.AutoFarmRoads; Config.AutoFarmRoads=false
-                  local truck,seat=getCurrentVehicle(); logGas("Gasolinera cerca en "..tostring(pos)..", bajo del auto")
-                  hum.Jump=true; task.wait(1)
-                  local llego=caminarGas(pos+Vector3.new(0,0,5)); logGas("Llegue al Pump: "..tostring(llego))
-                  if llego and fireproximityprompt then local hold=d.HoldDuration; d.HoldDuration=0; fireproximityprompt(d,0); task.wait(0.5); d.HoldDuration=hold; logGas("Gasolina sacada de esta gasolinera") end
-                  task.wait(2)
-                  local ok=refuelTruckFromNearbyCan(); logGas("Echada al auto: "..tostring(ok))
-                  if seat then caminarGas(seat.Position); pcall(function() seat:Sit(hum) end); task.wait(1); logGas("De vuelta en el coche, sigo manejando") end
-                  Config.AutoFarmRoads=autoAntes; FuelState.IsRefueling=false
+                  visitadasGas[clave]=tick(); llenarEnGasolinera(entrada)
                 end
               end
             end
