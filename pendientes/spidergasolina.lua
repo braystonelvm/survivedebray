@@ -882,21 +882,20 @@ local function caminarGas(destino)
   return true
 end
 task.spawn(function()
-  local tiles0=workspace.Map and workspace.Map:FindFirstChild("Tiles"); local total=0
-  if tiles0 then for _,tile in ipairs(tiles0:GetChildren()) do if tile.Name=="Gas Station" then total=total+1; logGas("Gasolinera registrada en "..tostring(tile:GetPivot().Position)) end end end
+  local cachePumps={}; local tiles0=workspace.Map and workspace.Map:FindFirstChild("Tiles"); local total=0
+  if tiles0 then for _,tile in ipairs(tiles0:GetChildren()) do if tile.Name=="Gas Station" then total=total+1; logGas("Gasolinera registrada en "..tostring(tile:GetPivot().Position)); for _,d in ipairs(tile:GetDescendants()) do if d:IsA("ProximityPrompt") and d.ObjectText=="Gas Pump" then local parte=d.Parent:IsA("BasePart") and d.Parent or d.Parent:FindFirstChildWhichIsA("BasePart",true); if parte then table.insert(cachePumps,{prompt=d,pos=parte.Position}) end end end end end end
   logGas("Spider gasolina listo: "..total.." gasolineras registradas, vigilando a 40 studs")
   while true do
     task.wait(1)
     local _,root,hum=getCharacterParts()
     if root and hum and hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and not FuelState.IsRefueling then
-      local tiles=workspace.Map and workspace.Map:FindFirstChild("Tiles")
-      if tiles then
-        for _,tile in ipairs(tiles:GetChildren()) do
-          if tile.Name=="Gas Station" then
-            for _,d in ipairs(tile:GetDescendants()) do
-              if d:IsA("ProximityPrompt") and d.ObjectText=="Gas Pump" and d.Enabled then
-                local parte=d.Parent:IsA("BasePart") and d.Parent or d.Parent:FindFirstChildWhichIsA("BasePart",true)
-                local pos=parte and parte.Position
+      do
+        for _,entrada in ipairs(cachePumps) do
+          do
+            do
+              local d=entrada.prompt
+              if d.Enabled then
+                local pos=entrada.pos
                 local clave=pos and string.format("%.0f_%.0f",pos.X,pos.Z)
                 if pos and (pos-root.Position).Magnitude<=40 and not (visitadasGas[clave] and tick()-visitadasGas[clave]<180) then
                   visitadasGas[clave]=tick(); FuelState.IsRefueling=true
