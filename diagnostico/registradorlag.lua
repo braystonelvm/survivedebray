@@ -33,3 +33,7 @@ local continuo=false
 Tab:AddToggle("Continuo",{Title="Registrar constantemente (cada 10s)",Default=false,Callback=function(v) continuo=v; if v then task.spawn(function() while continuo do analizar(); task.wait(10) end end) end end})
 Tab:AddButton({Title="COPIAR DATOS",Callback=function() if setclipboard then setclipboard(table.concat(lineas,"\n")) end end})
 log("Registrador de lag listo. Usalo cuando sientas lag y tambien sin lag para comparar.")
+local guiHud=Instance.new("ScreenGui"); guiHud.Name="LagHud"; guiHud.ResetOnSpawn=false; guiHud.Parent=lp.PlayerGui
+local circulo=Instance.new("TextButton"); circulo.Size=UDim2.new(0,54,0,54); circulo.Position=UDim2.new(1,-70,0,120); circulo.Text="LAG"; circulo.Font=Enum.Font.GothamBold; circulo.TextColor3=Color3.new(1,1,1); circulo.BackgroundColor3=Color3.fromRGB(40,40,60); circulo.Parent=guiHud
+local esquina=Instance.new("UICorner"); esquina.CornerRadius=UDim.new(1,0); esquina.Parent=circulo
+circulo.MouseButton1Click:Connect(function() local vim=game:GetService("VirtualInputManager"); vim:SendKeyEvent(true,Enum.KeyCode.RightControl,false,game); vim:SendKeyEvent(false,Enum.KeyCode.RightControl,false,game) end)
