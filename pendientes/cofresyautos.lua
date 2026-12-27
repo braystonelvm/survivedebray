@@ -1592,18 +1592,18 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- AGREGADO: PANEL HUD DE TRUCKS (contador + lista, ubicacion y distancia)
+-- AGREGADO: PESTAÑA TRUCKS/LOGS dentro del mismo menú (contador + lista + logs)
 -- Solo lectura del registro existente; no quita ni cambia ninguna funcion.
 -- ==============================================================================
 local TruckPanel = Instance.new("Frame")
-TruckPanel.Name = "TruckPanelHUD"
-TruckPanel.Size = UDim2.new(0, 300, 0, 340)
-TruckPanel.Position = UDim2.new(1, -310, 0, 10)
+TruckPanel.Name = "TruckTab"
+TruckPanel.Size = UDim2.new(1, 0, 1, -36)
+TruckPanel.Position = UDim2.new(0, 0, 0, 36)
 TruckPanel.BackgroundColor3 = Color3.fromRGB(15, 17, 23)
-TruckPanel.BackgroundTransparency = 0.15
-TruckPanel.Active = true
-TruckPanel.Draggable = true
-TruckPanel.Parent = ScreenGui
+TruckPanel.BorderSizePixel = 0
+TruckPanel.ZIndex = 10
+TruckPanel.Visible = false
+TruckPanel.Parent = MainFrame
 local TruckPanelCorner = Instance.new("UICorner")
 TruckPanelCorner.CornerRadius = UDim.new(0, 10)
 TruckPanelCorner.Parent = TruckPanel
@@ -1615,15 +1615,17 @@ TruckPanelTitle.Text = "🚚 TRUCKS: 0 total | 0 destruidos"
 TruckPanelTitle.TextColor3 = Color3.fromRGB(255, 170, 0)
 TruckPanelTitle.TextSize = 12
 TruckPanelTitle.Font = Enum.Font.GothamBold
+TruckPanelTitle.ZIndex = 11
 TruckPanelTitle.Parent = TruckPanel
 
 local TruckPanelList = Instance.new("ScrollingFrame")
-TruckPanelList.Size = UDim2.new(1, -12, 1, -42)
+TruckPanelList.Size = UDim2.new(1, -12, 0, 240)
 TruckPanelList.Position = UDim2.new(0, 6, 0, 36)
 TruckPanelList.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
 TruckPanelList.BorderSizePixel = 0
 TruckPanelList.ScrollBarThickness = 6
 TruckPanelList.CanvasSize = UDim2.new(0, 0, 0, 0)
+TruckPanelList.ZIndex = 11
 TruckPanelList.Parent = TruckPanel
 
 local TruckPanelText = Instance.new("TextLabel")
@@ -1636,7 +1638,87 @@ TruckPanelText.Font = Enum.Font.Code
 TruckPanelText.TextXAlignment = Enum.TextXAlignment.Left
 TruckPanelText.TextYAlignment = Enum.TextYAlignment.Top
 TruckPanelText.Text = "Escaneando trucks..."
+TruckPanelText.ZIndex = 12
 TruckPanelText.Parent = TruckPanelList
+
+-- Logs dentro de la misma pestaña
+local TruckLogTitle = Instance.new("TextLabel")
+TruckLogTitle.Size = UDim2.new(1, -12, 0, 22)
+TruckLogTitle.Position = UDim2.new(0, 6, 0, 282)
+TruckLogTitle.BackgroundTransparency = 1
+TruckLogTitle.Text = "📋 LOGS"
+TruckLogTitle.TextColor3 = Color3.fromRGB(255, 170, 0)
+TruckLogTitle.TextSize = 11
+TruckLogTitle.Font = Enum.Font.GothamBold
+TruckLogTitle.TextXAlignment = Enum.TextXAlignment.Left
+TruckLogTitle.ZIndex = 11
+TruckLogTitle.Parent = TruckPanel
+
+local TruckLogList = Instance.new("ScrollingFrame")
+TruckLogList.Size = UDim2.new(1, -12, 0, 108)
+TruckLogList.Position = UDim2.new(0, 6, 0, 304)
+TruckLogList.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+TruckLogList.BorderSizePixel = 0
+TruckLogList.ScrollBarThickness = 6
+TruckLogList.CanvasSize = UDim2.new(0, 0, 0, 0)
+TruckLogList.ZIndex = 11
+TruckLogList.Parent = TruckPanel
+
+local TruckLogText = Instance.new("TextLabel")
+TruckLogText.Size = UDim2.new(1, -8, 0, 0)
+TruckLogText.Position = UDim2.new(0, 4, 0, 2)
+TruckLogText.BackgroundTransparency = 1
+TruckLogText.TextColor3 = Color3.fromRGB(180, 255, 210)
+TruckLogText.TextSize = 10
+TruckLogText.Font = Enum.Font.Code
+TruckLogText.TextXAlignment = Enum.TextXAlignment.Left
+TruckLogText.TextYAlignment = Enum.TextYAlignment.Top
+TruckLogText.Text = "Sin logs todavia."
+TruckLogText.ZIndex = 12
+TruckLogText.Parent = TruckLogList
+
+local TruckCopyBtn = Instance.new("TextButton")
+TruckCopyBtn.Size = UDim2.new(1, -12, 0, 28)
+TruckCopyBtn.Position = UDim2.new(0, 6, 1, -34)
+TruckCopyBtn.BackgroundColor3 = Color3.fromRGB(40, 130, 80)
+TruckCopyBtn.Text = "📋 COPIAR DATOS"
+TruckCopyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+TruckCopyBtn.TextSize = 11
+TruckCopyBtn.Font = Enum.Font.GothamBold
+TruckCopyBtn.ZIndex = 11
+TruckCopyBtn.Parent = TruckPanel
+TruckCopyBtn.MouseButton1Click:Connect(function()
+    if setclipboard then setclipboard(table.concat(LogLines, "\n")) end
+    State.CurrentStatus = "Datos copiados (" .. #LogLines .. " lineas)"
+end)
+
+-- Pestañas del menú: MENÚ | TRUCKS
+local function createTabBtn(text, xOffset)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0, 92, 0, 28)
+    b.Position = UDim2.new(1, xOffset, 0, 4)
+    b.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(255, 255, 255)
+    b.TextSize = 10
+    b.Font = Enum.Font.GothamBold
+    b.ZIndex = 20
+    b.Parent = MainFrame
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 6)
+    c.Parent = b
+    return b
+end
+local MenuTabBtn = createTabBtn("🏠 MENÚ", -192)
+local TrucksTabBtn = createTabBtn("🚚 TRUCKS", -96)
+local function showTab(trucks)
+    TruckPanel.Visible = trucks
+    MenuTabBtn.BackgroundColor3 = trucks and Color3.fromRGB(45, 50, 65) or Color3.fromRGB(220, 120, 20)
+    TrucksTabBtn.BackgroundColor3 = trucks and Color3.fromRGB(220, 120, 20) or Color3.fromRGB(45, 50, 65)
+end
+MenuTabBtn.MouseButton1Click:Connect(function() showTab(false) end)
+TrucksTabBtn.MouseButton1Click:Connect(function() showTab(true) end)
+showTab(false)
 
 task.spawn(function()
     while TruckPanel.Parent do
@@ -1676,6 +1758,13 @@ task.spawn(function()
                 for _, row in ipairs(rows) do table.insert(lines, row.Text) end
                 TruckPanelText.Text = table.concat(lines, "\n")
             end
+            local logStart = math.max(1, #LogLines - 59)
+            local logSlice = {}
+            for i = logStart, #LogLines do table.insert(logSlice, LogLines[i]) end
+            TruckLogText.Text = #logSlice > 0 and table.concat(logSlice, "\n") or "Sin logs todavia."
+            local lh = math.max(30, #logSlice * 13 + 8)
+            TruckLogText.Size = UDim2.new(1, -8, 0, lh)
+            TruckLogList.CanvasSize = UDim2.new(0, 0, 0, lh)
             local h = math.max(30, #rows * 30 + 8)
             TruckPanelText.Size = UDim2.new(1, -8, 0, h)
             TruckPanelList.CanvasSize = UDim2.new(0, 0, 0, h)
@@ -1684,6 +1773,6 @@ task.spawn(function()
         task.wait(2)
     end
 end)
-log("Panel HUD de trucks activo: contador, lista, ubicacion y distancia cada 2s.")
+log("Pestaña TRUCKS activa en el menú: contador, lista, logs y COPIAR DATOS.")
 
 log("Cofres completo listo: original V5.2 + trucks destruidos + ZHUB siempre activo.")
