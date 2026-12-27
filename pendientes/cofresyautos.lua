@@ -1,22 +1,5 @@
 -- ==============================================================================
--- COFRES Y AUTOS V1 (PENDIENTE DE PROBAR EN JUEGO)
--- Base: cofres.lua (CHEST & LOOT ROAMER V5.2) + detectorauto.lua (deteccion
--- Truck) + chatarrero.lua repairCarWithHammer + saltar.lua getTruckHealth.
---
--- Que hace:
---   * Vuela patrullando y saquea cofres cerrados (omite abiertos y la base).
---   * Si detecta un Truck DESTRUIDO cerca, se desvia, se acerca y trata de
---     repararlo/desbloquearlo UNA sola vez por visita:
---       1) prompt(s) habilitado(s) del truck de reparar/desbloquear/usar
---       2) Repair Hammer (swap + RemoteEvent "Repair" + Activate)
---   * Truck sano o ya suyo: NO se marca, NO se le pone sombra/highlight y
---     no se vuelve a visitar para desbloquear.
---   * Si falla (ej. no alcanza la chatarra): NO entra en bucle. Ese truck
---     queda en cooldown largo (10 min por defecto) y sigue con los cofres;
---     vuelve mas rato, cuando quizas ya tenga mas chatarra.
---   * Registrador con boton COPIAR DATOS (regla de lincoln): datos del
---     truck, prompts, salud, atributos, chatarra detectable y resultado.
--- GUI nativa, sin Fluent. Todo con pcall y timeouts: sin bucles infinitos.
+-- COFRES COMPLETO: CHEST & LOOT ROAMER V5.2 ORIGINAL + TRUCKS + ZHUB (sin quitar funciones)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -28,41 +11,762 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local lp = Players.LocalPlayer
 
 local BaseCenter = Vector3.new(0, 0, 0)
-local BASE_SAFE_RADIUS = 145 -- Radio de la base donde NO tocara nada
+local BASE_SAFE_RADIUS = 145 -- Radio de la base donde NO tocará nada
 
-local Config = {
-    FlySpeed = 170,
-    ChestWaitTime = 1.0,
-    MapBoundaryRadius = 1250,
-    NearbyRadarRadius = 350,     -- radio para desviarse a un cofre
-    TruckScanRadius = 800,       -- radio para desviarse a un truck destruido
-    TruckRetryCooldown = 600,    -- 10 min sin reintentar el mismo truck
-    TruckAttemptSeconds = 4,     -- maximo martillando por visita
-    DestroyedRatio = 0.05,       -- vida <= 5% = destruido
-    RepairedRatio = 0.20,        -- vida > 20% y sin Dead = reparado
-}
-
-local State = {
-    Running = false,
-    Paused = false,
-    NoclipEnabled = false,
-    ReturningToBase = false,
-    ChestsEnabled = true,
-    TrucksEnabled = true,
-    CurrentStatus = "Inactivo",
-    PatrolStep = 1,
-    TotalChestsLooted = 0,
-    TotalTrucksRepaired = 0,
-    TotalTruckAttempts = 0,
-}
-
--- Eliminar desenfoques previos (como cofres.lua)
+-- Eliminar desenfoques previos
 pcall(function()
     for _, obj in ipairs(Lighting:GetChildren()) do
         if obj:IsA("BlurEffect") then obj:Destroy() end
     end
 end)
 
+local State = {
+    Running = false,
+    Paused = false,
+    NoclipEnabled = false,
+    CurrentStatus = "Inactivo",
+    FlySpeed = 170,
+    ChestWaitTime = 1.0,
+    MapBoundaryRadius = 1250,
+    NearbyRadarRadius = 350,
+    ItemRadarRadius = 180,
+    CollectDroppedItems = true,
+    LoopAll = true,
+    TotalChestsLooted = 0,
+    TotalItemsCollected = 0,
+    PatrolStep = 1,
+    ReturningToBase = false,
+
+    -- FILTRO DE BASURA (ACTIVADO POR DEFECTO)
+    FilterBlacklist = true,
+
+    -- MODO FUEL
+    FuelOnlyMode = false,
+    FuelScanRadius = 500,
+    TrucksEnabled = true,
+    TotalTrucksRepaired = 0,
+    TotalTruckAttempts = 0
+}
+
+-- LISTA NEGRA DE LOS 25 ELEMENTOS A OMITIR EN EXPEDICIÓN
+local BLACKLIST_ITEMS = {
+    ["ac"] = true,
+    ["bat"] = true,
+    ["battery"] = true,
+    ["battery pack"] = true,
+    ["beans"] = true,
+    ["bloxiade"] = true,
+    ["bloxy cola"] = true,
+    ["bucket"] = true,
+    ["carrot"] = true,
+    ["chainsaw"] = true,
+    ["chips"] = true,
+    ["food"] = true,
+    ["fuel"] = true,
+    ["gas mask"] = true,
+    ["mre"] = true,
+    ["refined fuel"] = true,
+    ["refined metal"] = true,
+    ["satellite dish"] = true,
+    ["scrap"] = true,
+    ["screws"] = true,
+    ["spatula"] = true,
+    ["spear"] = true,
+    ["tv"] = true,
+    ["watch"] = true,
+    ["wrench"] = true
+}
+
+-- Palabras cortas con coincidencia estricta de límites de palabra
+local SHORT_EXACT_WORDS = {
+    ["ac"] = true,
+    ["bat"] = true,
+    ["tv"] = true,
+    ["mre"] = true
+}
+
+local function isBlacklisted(nameLower, typeLower)
+    if not State.FilterBlacklist then return false end
+
+    if BLACKLIST_ITEMS[nameLower] or (typeLower and BLACKLIST_ITEMS[typeLower]) then
+        return true
+    end
+
+    for targetName, _ in pairs(BLACKLIST_ITEMS) do
+        if SHORT_EXACT_WORDS[targetName] then
+            if nameLower == targetName 
+               or nameLower:find("^" .. targetName .. "[%s%-_]") 
+               or nameLower:find("[%s%-_]" .. targetName .. "$") 
+               or nameLower:find("[%s%-_]" .. targetName .. "[%s%-_]") then
+                return true
+            end
+        else
+            if nameLower:find(targetName, 1, true) then
+                return true
+            end
+        end
+    end
+
+    return false
+end
+
+local KnownChests = {}
+local VisitedChests = {}
+local PassedItemsCooldown = {}
+
+local PickUpRemote = nil
+task.spawn(function()
+    local rem = ReplicatedStorage:WaitForChild("Remotes", 5)
+    local inter = rem and rem:WaitForChild("Interaction", 5)
+    if inter then
+        PickUpRemote = inter:WaitForChild("PickUpItem", 5)
+    end
+end)
+
+RunService.RenderStepped:Connect(function()
+    pcall(function()
+        UserInputService.MouseIconEnabled = true
+    end)
+end)
+
+-- ==============================================================================
+-- 1. FÍSICAS DE VUELO, NOCLIP Y LIMPIEZA TOTAL
+-- ==============================================================================
+
+local function getRootPart()
+    local char = lp.Character
+    return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
+end
+
+local function restoreCollisions()
+    local char = lp.Character
+    if char then
+        for _, p in ipairs(char:GetDescendants()) do
+            if p:IsA("BasePart") then p.CanCollide = true end
+        end
+    end
+end
+
+local function removeAllModifications()
+    local root = getRootPart()
+    local char = lp.Character
+
+    if root then
+        for _, obj in ipairs(root:GetChildren()) do
+            if obj.Name:find("BP") or obj.Name:find("BG") or obj:IsA("BodyPosition") or obj:IsA("BodyGyro") or obj:IsA("BodyVelocity") then
+                obj:Destroy()
+            end
+        end
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end
+
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.PlatformStand = false
+            hum:ChangeState(Enum.HumanoidStateType.Freefall)
+        end
+    end
+
+    restoreCollisions()
+end
+
+RunService.Stepped:Connect(function()
+    if State.Running and not State.Paused and State.NoclipEnabled then
+        local char = lp.Character
+        if char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") then p.CanCollide = false end
+            end
+        end
+    end
+end)
+
+local function getOrCreatePhysics(root, initialPos)
+    local bodyPos = root:FindFirstChild("ChestRoamBP")
+    if not bodyPos then
+        bodyPos = Instance.new("BodyPosition")
+        bodyPos.Name = "ChestRoamBP"
+        bodyPos.MaxForce = Vector3.new(1e6, math.huge, 1e6)
+        bodyPos.P = 28000
+        bodyPos.D = 900
+        bodyPos.Position = initialPos or root.Position
+        bodyPos.Parent = root
+    end
+
+    local bodyGyro = root:FindFirstChild("ChestRoamBG")
+    if not bodyGyro then
+        bodyGyro = Instance.new("BodyGyro")
+        bodyGyro.Name = "ChestRoamBG"
+        bodyGyro.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+        bodyGyro.CFrame = root.CFrame
+        bodyGyro.Parent = root
+    end
+
+    return bodyPos, bodyGyro
+end
+
+local function secureFlightStart()
+    local root = getRootPart()
+    if not root then return false end
+
+    root.AssemblyLinearVelocity = Vector3.zero
+    local bodyPos = getOrCreatePhysics(root, root.Position + Vector3.new(0, 3, 0))
+    bodyPos.Position = root.Position + Vector3.new(0, 3, 0)
+    task.wait(0.15)
+    return true
+end
+
+local function flyMoveTo3D(targetPos, speed, stopDistance)
+    stopDistance = stopDistance or 3.2
+    local root = getRootPart()
+    if not root then return false end
+
+    local finalDest = targetPos + Vector3.new(0, 2.2, 0)
+    local bodyPos = getOrCreatePhysics(root, root.Position)
+    local timeout = tick() + 25
+    local lastPos = root.Position
+    local stuckCounter = 0
+
+    while State.Running and tick() < timeout do
+        RunService.Heartbeat:Wait()
+
+        while State.Running and State.Paused do
+            bodyPos.Position = root.Position
+            task.wait(0.2)
+        end
+
+        if not State.Running then break end
+
+        local diff = finalDest - root.Position
+        local dist = diff.Magnitude
+
+        if dist <= stopDistance then
+            bodyPos.Position = finalDest
+            return true
+        end
+
+        if (root.Position - lastPos).Magnitude < 0.25 then
+            stuckCounter = stuckCounter + 1
+            if stuckCounter >= 25 then
+                bodyPos.Position = root.Position + Vector3.new(0, 4, 0)
+                stuckCounter = 0
+            end
+        else
+            stuckCounter = 0
+            lastPos = root.Position
+        end
+
+        local stepDir = diff.Unit
+        local nextStep = root.Position + (stepDir * (speed * 0.1))
+        bodyPos.Position = nextStep
+    end
+
+    if bodyPos then bodyPos.Position = finalDest end
+    return false
+end
+
+-- ==============================================================================
+-- 2. DETECCIÓN DE COFRES (OMITE ABIERTOS Y OMITE LA BASE)
+-- ==============================================================================
+
+local function isInsideBase(pos)
+    local horiz = Vector3.new(pos.X - BaseCenter.X, 0, pos.Z - BaseCenter.Z)
+    return horiz.Magnitude <= BASE_SAFE_RADIUS
+end
+
+local function isChestModel(obj)
+    if not (obj:IsA("Model") or obj:IsA("BasePart")) then return false end
+    if obj == lp.Character or obj:IsDescendantOf(lp.Character) then return false end
+
+    local part = obj:IsA("BasePart") and obj or (obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart"))
+    if part and isInsideBase(part.Position) then
+        return false
+    end
+
+    if obj:GetAttribute("Open") == true 
+       or obj:GetAttribute("Opened") == true 
+       or obj:GetAttribute("Looted") == true 
+       or obj:GetAttribute("Empty") == true then
+        return false
+    end
+
+    local prompt = obj:FindFirstChildOfClass("ProximityPrompt") or obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if prompt then
+        if not prompt.Enabled then return false end
+        local text = (prompt.ObjectText .. " " .. prompt.ActionText):lower()
+        if text:find("open") or text:find("abrir") or text:find("crate") or text:find("chest") then
+            return true
+        end
+    end
+
+    if obj:GetAttribute("Crate") == true then return true end
+    if obj.Parent and obj.Parent.Name == "Crates" then return true end
+
+    return false
+end
+
+local function registerChest(item)
+    if not item or not item.Parent then return end
+    if isChestModel(item) and not KnownChests[item] then
+        local part = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
+        if part and not isInsideBase(part.Position) then
+            KnownChests[item] = {
+                Instance = item,
+                Part = part,
+                Name = item.Name
+            }
+        end
+    end
+end
+
+task.spawn(function()
+    local mapFolder = workspace:FindFirstChild("Map")
+    local cratesFolder = mapFolder and mapFolder:FindFirstChild("Crates")
+
+    if cratesFolder then
+        cratesFolder.ChildAdded:Connect(registerChest)
+        for _, c in ipairs(cratesFolder:GetChildren()) do registerChest(c) end
+    end
+
+    workspace.DescendantAdded:Connect(function(desc)
+        if desc.Parent and desc.Parent.Name == "Crates" then
+            registerChest(desc)
+        elseif isChestModel(desc) then
+            registerChest(desc)
+        end
+    end)
+end)
+
+local function scanLoadedChestsAroundPlayer()
+    local root = getRootPart()
+    if not root then return end
+
+    local mapFolder = workspace:FindFirstChild("Map")
+    local cratesFolder = mapFolder and mapFolder:FindFirstChild("Crates")
+
+    if cratesFolder then
+        for _, c in ipairs(cratesFolder:GetChildren()) do registerChest(c) end
+    end
+
+    for _, container in ipairs({workspace:FindFirstChild("Structures"), mapFolder}) do
+        if container then
+            for _, desc in ipairs(container:GetChildren()) do
+                if isChestModel(desc) then registerChest(desc) end
+            end
+        end
+    end
+end
+
+-- ==============================================================================
+-- 3. DETECCIÓN DE ÍTEMS Y GALONES (CON FILTRO DE BASURA)
+-- ==============================================================================
+
+local function isCollectableDroppedItem(item)
+    if not item or not item.Parent then return false end
+    if item == lp.Character or item:IsDescendantOf(lp.Character) then return false end
+
+    local part = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
+    if not part or isInsideBase(part.Position) then
+        return false
+    end
+
+    local n = item.Name:lower()
+    local itemType = tostring(item:GetAttribute("ItemType") or ""):lower()
+    local toolType = tostring(item:GetAttribute("ToolType") or ""):lower()
+
+    -- Comprobar si está en la lista negra
+    if isBlacklisted(n, itemType) then
+        return false
+    end
+
+    if itemType == "food" or n:find("carrot") then
+        return false
+    end
+
+    if item:GetAttribute("CanPickUp") ~= nil 
+       or item:GetAttribute("ToolLoaded") == true 
+       or item:GetAttribute("Tier") ~= nil 
+       or item:IsA("Tool") 
+       or itemType == "ammo" 
+       or toolType ~= "" 
+       or n:find("ammo") 
+       or n:find("medkit") 
+       or n:find("bandage") 
+       or n:find("turret") 
+       or n:find("wire") 
+       or n:find("gun") 
+       or n:find("shotgun") 
+       or n:find("rifle") 
+       or n:find("grenade") 
+       or n:find("molotov") then
+        return true
+    end
+
+    return false
+end
+
+local function getNearestLootItem(currentPos, maxDist)
+    local dropped = workspace:FindFirstChild("DroppedItems")
+    if not dropped then return nil end
+
+    local best = nil
+    local shortest = maxDist
+    local now = tick()
+
+    for _, item in ipairs(dropped:GetChildren()) do
+        if not (PassedItemsCooldown[item] and now < PassedItemsCooldown[item]) then
+            if isCollectableDroppedItem(item) then
+                local part = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
+                if part and not isInsideBase(part.Position) then
+                    local d = (part.Position - currentPos).Magnitude
+                    if d < shortest then
+                        shortest = d
+                        best = {
+                            Instance = item,
+                            Part = part,
+                            Pos = part.Position,
+                            Name = item.Name,
+                            Dist = d
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+-- Selector exclusivo de combustible en base (se mantiene intacto sin filtro)
+local function getNearestBaseFuelCan(currentPos)
+    local dropped = workspace:FindFirstChild("DroppedItems")
+    if not dropped then return nil end
+
+    local best = nil
+    local shortest = math.huge
+    local now = tick()
+
+    for _, item in ipairs(dropped:GetChildren()) do
+        if not (PassedItemsCooldown[item] and now < PassedItemsCooldown[item]) then
+            local n = item.Name:lower()
+            local isFuel = (n == "fuel" or n == "refined fuel" or n:find("fuel") or n:find("gas") or n:find("jerry")) and not n:find("mask")
+            if isFuel then
+                local part = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
+                if part then
+                    local distFromBase = (Vector3.new(part.Position.X, 0, part.Position.Z) - Vector3.new(BaseCenter.X, 0, BaseCenter.Z)).Magnitude
+
+                    if distFromBase > BASE_SAFE_RADIUS and distFromBase <= State.FuelScanRadius then
+                        local d = (part.Position - currentPos).Magnitude
+                        if d < shortest then
+                            shortest = d
+                            best = {
+                                Instance = item,
+                                Part = part,
+                                Pos = part.Position,
+                                Name = item.Name,
+                                Dist = d
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+-- ==============================================================================
+-- 4. WAYPOINTS DE PATRULLA
+-- ==============================================================================
+
+local function getEffectiveMapRadius()
+    local rawRadius = workspace:GetAttribute("MapRadius") or workspace:GetAttribute("WorldRadius")
+    if rawRadius and type(rawRadius) == "number" then
+        if rawRadius < 100 then
+            return math.clamp(rawRadius * 32, 700, 2200)
+        else
+            return math.clamp(rawRadius, 700, 2500)
+        end
+    end
+    return State.MapBoundaryRadius
+end
+
+local function buildExplorationWaypoints()
+    local maxRadius = getEffectiveMapRadius()
+    local gen = workspace:FindFirstChild("Generator") or workspace:FindFirstChild("Center")
+    local center = (gen and gen:IsA("BasePart") and gen.Position) or BaseCenter
+    local waypoints = {}
+    local rOuter = maxRadius
+    local rMid = math.max(BASE_SAFE_RADIUS + 80, maxRadius * 0.55)
+
+    for angle = 0, 315, 45 do
+        local rad = math.rad(angle)
+        table.insert(waypoints, Vector3.new(center.X + math.cos(rad) * rOuter, 18, center.Z + math.sin(rad) * rOuter))
+    end
+
+    for angle = 22.5, 337.5, 45 do
+        local rad = math.rad(angle)
+        table.insert(waypoints, Vector3.new(center.X + math.cos(rad) * rMid, 18, center.Z + math.sin(rad) * rMid))
+    end
+
+    return waypoints
+end
+
+-- ==============================================================================
+-- 5. ACCIONES DE APAGADO Y RETORNO
+-- ==============================================================================
+
+local function executeImmediateStopAndClean()
+    State.Running = false
+    State.Paused = false
+    State.NoclipEnabled = false
+    State.ReturningToBase = false
+
+    removeAllModifications()
+    State.CurrentStatus = "Detenido. Modificaciones eliminadas (Personaje normal)."
+end
+
+local function executeReturnToBaseAndShutdown()
+    if not State.Running then
+        State.Running = true
+        secureFlightStart()
+        State.NoclipEnabled = true
+    end
+
+    State.ReturningToBase = true
+    State.CurrentStatus = "🚀 Volviendo a la Base..."
+
+    flyMoveTo3D(BaseCenter + Vector3.new(0, 3.5, 0), State.FlySpeed, 4.0)
+
+    executeImmediateStopAndClean()
+    State.CurrentStatus = "🟢 En Base: Todas las modificaciones apagadas."
+end
+
+-- ==============================================================================
+-- 6. INTERFAZ NATIVA (0% LAG - SIN DEPENDENCIAS EXTERNAS)
+-- ==============================================================================
+
+local GuiParent = gethui and gethui() or (CoreGui:FindFirstChild("RobloxGui") or lp:WaitForChild("PlayerGui"))
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ChestRoamerCleanGuiV52"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = GuiParent
+
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = UDim2.new(0, 440, 0, 440)
+MainFrame.Position = UDim2.new(0.5, -220, 0.5, -197)
+MainFrame.BackgroundColor3 = Color3.fromRGB(15, 17, 23)
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 10)
+MainCorner.Parent = MainFrame
+
+local TitleBar = Instance.new("TextLabel")
+TitleBar.Size = UDim2.new(1, 0, 0, 36)
+TitleBar.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
+TitleBar.Text = "  📦 COFRES COMPLETO V5.2 + TRUCKS + ZHUB"
+TitleBar.TextColor3 = Color3.fromRGB(255, 170, 0)
+TitleBar.TextSize = 11
+TitleBar.Font = Enum.Font.GothamBold
+TitleBar.TextXAlignment = Enum.TextXAlignment.Left
+TitleBar.Parent = MainFrame
+
+local TitleCorner = Instance.new("UICorner")
+TitleCorner.CornerRadius = UDim.new(0, 10)
+TitleCorner.Parent = TitleBar
+
+local StatusBox = Instance.new("TextLabel")
+StatusBox.Size = UDim2.new(1, -20, 0, 80)
+StatusBox.Position = UDim2.new(0, 10, 0, 44)
+StatusBox.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
+StatusBox.TextColor3 = Color3.fromRGB(0, 255, 170)
+StatusBox.TextSize = 10
+StatusBox.Font = Enum.Font.Code
+StatusBox.TextXAlignment = Enum.TextXAlignment.Left
+StatusBox.TextYAlignment = Enum.TextYAlignment.Top
+StatusBox.Text = "Iniciando sistema..."
+StatusBox.Parent = MainFrame
+
+local StatusCorner = Instance.new("UICorner")
+StatusCorner.CornerRadius = UDim.new(0, 6)
+StatusCorner.Parent = StatusBox
+
+local function createBtn(text, color, pos, size, callback)
+    local btn = Instance.new("TextButton")
+    btn.Size = size
+    btn.Position = pos
+    btn.BackgroundColor3 = color
+    btn.Text = text
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.TextSize = 10
+    btn.Font = Enum.Font.GothamBold
+    btn.Parent = MainFrame
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 6)
+    corner.Parent = btn
+
+    btn.MouseButton1Click:Connect(callback)
+    return btn
+end
+
+-- Botón 1: Iniciar
+createBtn("▶ INICIAR EXPEDICIÓN", Color3.fromRGB(30, 150, 70), UDim2.new(0, 10, 0, 134), UDim2.new(0.48, -5, 0, 38), function()
+    if State.Running then return end
+    State.Running = true
+    State.Paused = false
+    State.NoclipEnabled = false
+    State.ReturningToBase = false
+    State.PatrolStep = 1
+    table.clear(VisitedChests)
+
+    State.CurrentStatus = "Iniciando Fly seguro..."
+    secureFlightStart()
+
+    task.spawn(function()
+        for s = 3, 1, -1 do
+            if not State.Running then break end
+            State.CurrentStatus = string.format("Fly activo. Noclip en %ds...", s)
+            task.wait(1)
+        end
+        if State.Running then
+            State.NoclipEnabled = true
+            State.CurrentStatus = State.FuelOnlyMode and "Modo Fuel Base activo..." or "Explorando mapa (Filtros activos)..."
+        end
+    end)
+end)
+
+-- Botón 2: Volver a Base y Apagar
+createBtn("🏠 BASE Y APAGAR", Color3.fromRGB(40, 130, 80), UDim2.new(0.52, 0, 0, 134), UDim2.new(0.48, -10, 0, 38), executeReturnToBaseAndShutdown)
+
+-- Botón 3: Toggle Fuel Fuera de Base
+local FuelBtn
+FuelBtn = createBtn("⛽ SOLO FUEL (EXTERIOR): OFF", Color3.fromRGB(45, 50, 65), UDim2.new(0, 10, 0, 180), UDim2.new(1, -20, 0, 34), function()
+    State.FuelOnlyMode = not State.FuelOnlyMode
+    if State.FuelOnlyMode then
+        FuelBtn.BackgroundColor3 = Color3.fromRGB(220, 120, 20)
+        FuelBtn.Text = string.format("⛽ SOLO FUEL: ON (%d-%d STUDS)", BASE_SAFE_RADIUS, State.FuelScanRadius)
+    else
+        FuelBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+        FuelBtn.Text = "⛽ SOLO FUEL (EXTERIOR): OFF"
+    end
+end)
+
+-- Botón 4: STOP Y LIMPIAR TODO
+createBtn("⏹ STOP Y LIMPIAR TODO", Color3.fromRGB(180, 40, 50), UDim2.new(0, 10, 0, 222), UDim2.new(0.48, -5, 0, 32), executeImmediateStopAndClean)
+
+-- Botón 5: Pausa
+createBtn("⏸ PAUSA / REANUDAR", Color3.fromRGB(60, 65, 80), UDim2.new(0.52, 0, 0, 222), UDim2.new(0.48, -10, 0, 32), function()
+    if State.Running then
+        State.Paused = not State.Paused
+        State.CurrentStatus = State.Paused and "Pausado manualmente" or "Reanudado"
+    end
+end)
+
+-- Botón 6: Configurar Radio de Fuel (+/- 100)
+createBtn("➖ RADIO FUEL (-100)", Color3.fromRGB(35, 40, 50), UDim2.new(0, 10, 0, 260), UDim2.new(0.48, -5, 0, 28), function()
+    State.FuelScanRadius = math.max(BASE_SAFE_RADIUS + 50, State.FuelScanRadius - 100)
+    if State.FuelOnlyMode then
+        FuelBtn.Text = string.format("⛽ SOLO FUEL: ON (%d-%d STUDS)", BASE_SAFE_RADIUS, State.FuelScanRadius)
+    end
+end)
+
+createBtn("➕ RADIO FUEL (+100)", Color3.fromRGB(35, 40, 50), UDim2.new(0.52, 0, 0, 260), UDim2.new(0.48, -10, 0, 28), function()
+    State.FuelScanRadius = math.min(1500, State.FuelScanRadius + 100)
+    if State.FuelOnlyMode then
+        FuelBtn.Text = string.format("⛽ SOLO FUEL: ON (%d-%d STUDS)", BASE_SAFE_RADIUS, State.FuelScanRadius)
+    end
+end)
+
+-- Botón 7: TOGGLE FILTRO DE BASURA (25 ÍTEMS)
+local FilterBtn
+FilterBtn = createBtn("🚫 OMITIR BASURA (25 ÍTEMS): ON", Color3.fromRGB(180, 45, 55), UDim2.new(0, 10, 0, 296), UDim2.new(1, -20, 0, 34), function()
+    State.FilterBlacklist = not State.FilterBlacklist
+    if State.FilterBlacklist then
+        FilterBtn.BackgroundColor3 = Color3.fromRGB(180, 45, 55)
+        FilterBtn.Text = "🚫 OMITIR BASURA (25 ÍTEMS): ON"
+    else
+        FilterBtn.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+        FilterBtn.Text = "⚪ OMITIR BASURA: OFF (RECOGE TODO)"
+    end
+end)
+
+
+-- Botones agregados: trucks + copiar datos
+createBtn("🔄 RE-ESCANEAR TRUCKS", Color3.fromRGB(35, 40, 50), UDim2.new(0, 10, 0, 338), UDim2.new(0.48, -5, 0, 32), function()
+    scanTrucks(true)
+    State.CurrentStatus = "Trucks re-escaneados: " .. #TruckRegistry .. " registrados"
+    log("Re-escaneo manual de trucks: %d registrados", #TruckRegistry)
+end)
+createBtn("📋 COPIAR DATOS", Color3.fromRGB(40, 130, 80), UDim2.new(0.52, 0, 0, 338), UDim2.new(0.48, -10, 0, 32), function()
+    if setclipboard then setclipboard(table.concat(LogLines, "\n")) end
+    State.CurrentStatus = "Datos copiados (" .. #LogLines .. " lineas)"
+end)
+createBtn("🧹 LIMPIAR REGISTRO TRUCKS", Color3.fromRGB(35, 40, 50), UDim2.new(0, 10, 0, 378), UDim2.new(1, -20, 0, 28), function()
+    table.clear(TruckRegistry)
+    scanTrucks(true)
+    log("Registro de trucks limpiado y re-escaneado: %d", #TruckRegistry)
+end)
+
+-- Botón Flotante para Delta
+local FloatBtn = Instance.new("TextButton")
+FloatBtn.Size = UDim2.new(0, 48, 0, 48)
+FloatBtn.Position = UDim2.new(0.04, 0, 0.40, 0)
+FloatBtn.BackgroundColor3 = Color3.fromRGB(220, 120, 20)
+FloatBtn.Text = "📦\nROAM"
+FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+FloatBtn.TextSize = 10
+FloatBtn.Font = Enum.Font.GothamBold
+FloatBtn.Active = true
+FloatBtn.Draggable = true
+FloatBtn.Parent = ScreenGui
+
+local FloatCorner = Instance.new("UICorner")
+FloatCorner.CornerRadius = UDim.new(1, 0)
+FloatCorner.Parent = FloatBtn
+
+FloatBtn.MouseButton1Click:Connect(function()
+    MainFrame.Visible = not MainFrame.Visible
+end)
+
+-- Botón Flotante Rápido: Volver a Base y Apagar
+local QuickBaseBtn = Instance.new("TextButton")
+QuickBaseBtn.Size = UDim2.new(0, 48, 0, 48)
+QuickBaseBtn.Position = UDim2.new(0.04, 0, 0.49, 0)
+QuickBaseBtn.BackgroundColor3 = Color3.fromRGB(30, 140, 70)
+QuickBaseBtn.Text = "🏠\nBASE"
+QuickBaseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+QuickBaseBtn.TextSize = 10
+QuickBaseBtn.Font = Enum.Font.GothamBold
+QuickBaseBtn.Active = true
+QuickBaseBtn.Draggable = true
+QuickBaseBtn.Parent = ScreenGui
+
+local QuickBaseCorner = Instance.new("UICorner")
+QuickBaseCorner.CornerRadius = UDim.new(1, 0)
+QuickBaseCorner.Parent = QuickBaseBtn
+
+QuickBaseBtn.MouseButton1Click:Connect(executeReturnToBaseAndShutdown)
+
+
+-- ==============================================================================
+-- AGREGADO: TRUCKS DESTRUIDOS + REGISTRADOR (de cofresyautos.lua)
+-- Solo trucks destruidos; si no alcanza chatarra no bucle, cooldown 10 min.
+-- ==============================================================================
+local Config = {
+    TruckScanRadius = 800,
+    TruckRetryCooldown = 600,
+    TruckAttemptSeconds = 4,
+    DestroyedRatio = 0.05,
+    RepairedRatio = 0.20,
+    FlySpeed = 170,
+}
 -- ==============================================================================
 -- REGISTRADOR (con boton COPIAR DATOS en la GUI)
 -- ==============================================================================
@@ -146,253 +850,7 @@ end
 
 -- ==============================================================================
 -- FISICAS DE VUELO Y NOCLIP (de cofres.lua)
--- ==============================================================================
-local function getRootPart()
-    local char = lp.Character
-    return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
-end
 
-local function getHumanoid()
-    local char = lp.Character
-    return char and char:FindFirstChildOfClass("Humanoid")
-end
-
-local colisionesOriginales={}
-local function guardarColisiones()
-    local char=lp.Character
-    if char then for _,p in ipairs(char:GetDescendants()) do if p:IsA("BasePart") and colisionesOriginales[p]==nil then colisionesOriginales[p]=p.CanCollide end end end
-end
-local function restoreCollisions()
-    for p,valor in pairs(colisionesOriginales) do if p.Parent then p.CanCollide=valor end end
-end
-
-local function removeAllModifications()
-    local root = getRootPart()
-    local char = lp.Character
-    if root then
-        for _, obj in ipairs(root:GetChildren()) do
-            if obj.Name == "CofresAutosBP" or obj.Name == "CofresAutosBG"
-                or obj:IsA("BodyPosition") or obj:IsA("BodyGyro") or obj:IsA("BodyVelocity") then
-                pcall(function() obj:Destroy() end)
-            end
-        end
-        root.AssemblyLinearVelocity = Vector3.zero
-        root.AssemblyAngularVelocity = Vector3.zero
-    end
-    if char then
-        local hum = char:FindFirstChildOfClass("Humanoid")
-        if hum then
-            hum.PlatformStand = false
-            pcall(function() hum:ChangeState(Enum.HumanoidStateType.Freefall) end)
-        end
-    end
-    restoreCollisions()
-end
-
-RunService.Stepped:Connect(function()
-    if State.Running and not State.Paused and State.NoclipEnabled then guardarColisiones()
-        local char = lp.Character
-        if char then
-            for _, p in ipairs(char:GetDescendants()) do
-                if p:IsA("BasePart") then p.CanCollide = false end
-            end
-        end
-    end
-end)
-
-RunService.RenderStepped:Connect(function()
-    pcall(function() UserInputService.MouseIconEnabled = true end)
-end)
-
-local function getOrCreatePhysics(root, initialPos)
-    local bodyPos = root:FindFirstChild("CofresAutosBP")
-    if not bodyPos then
-        bodyPos = Instance.new("BodyPosition")
-        bodyPos.Name = "CofresAutosBP"
-        bodyPos.MaxForce = Vector3.new(1e6, math.huge, 1e6)
-        bodyPos.P = 28000
-        bodyPos.D = 900
-        bodyPos.Position = initialPos or root.Position
-        bodyPos.Parent = root
-    end
-    local bodyGyro = root:FindFirstChild("CofresAutosBG")
-    if not bodyGyro then
-        bodyGyro = Instance.new("BodyGyro")
-        bodyGyro.Name = "CofresAutosBG"
-        bodyGyro.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
-        bodyGyro.CFrame = root.CFrame
-        bodyGyro.Parent = root
-    end
-    return bodyPos, bodyGyro
-end
-
-local function secureFlightStart()
-    local root = getRootPart()
-    if not root then return false end
-    root.AssemblyLinearVelocity = Vector3.zero
-    local bodyPos = getOrCreatePhysics(root, root.Position + Vector3.new(0, 3, 0))
-    bodyPos.Position = root.Position + Vector3.new(0, 3, 0)
-    task.wait(0.15)
-    return true
-end
-
-local function flyMoveTo3D(targetPos, speed, stopDistance)
-    stopDistance = stopDistance or 3.2
-    local root = getRootPart()
-    if not root then return false end
-
-    local finalDest = targetPos + Vector3.new(0, 2.2, 0)
-    local bodyPos = getOrCreatePhysics(root, root.Position)
-    local timeout = tick() + 25
-    local lastPos = root.Position
-    local stuckCounter = 0
-
-    while State.Running and tick() < timeout do
-        RunService.Heartbeat:Wait()
-        while State.Running and State.Paused do
-            bodyPos.Position = root.Position
-            task.wait(0.2)
-        end
-        if not State.Running then break end
-
-        local diff = finalDest - root.Position
-        local dist = diff.Magnitude
-        if dist <= stopDistance then
-            bodyPos.Position = finalDest
-            return true
-        end
-
-        if (root.Position - lastPos).Magnitude < 0.25 then
-            stuckCounter = stuckCounter + 1
-            if stuckCounter >= 25 then
-                bodyPos.Position = root.Position + Vector3.new(0, 4, 0)
-                stuckCounter = 0
-            end
-        else
-            stuckCounter = 0
-            lastPos = root.Position
-        end
-
-        local nextStep = root.Position + (diff.Unit * (speed * 0.1))
-        bodyPos.Position = nextStep
-    end
-
-    if bodyPos and bodyPos.Parent then bodyPos.Position = finalDest end
-    return false
-end
-
-local function isInsideBase(pos)
-    local horiz = Vector3.new(pos.X - BaseCenter.X, 0, pos.Z - BaseCenter.Z)
-    return horiz.Magnitude <= BASE_SAFE_RADIUS
-end
-
--- ==============================================================================
--- COFRES (de cofres.lua: omite abiertos y omite la base)
--- ==============================================================================
-local KnownChests = {}
-local VisitedChests = {}
-
-local function chestPart(obj)
-    if obj:IsA("BasePart") then return obj end
-    return obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
-end
-
-local function isChestModel(obj)
-    if not (obj:IsA("Model") or obj:IsA("BasePart")) then return false end
-    if lp.Character and (obj == lp.Character or obj:IsDescendantOf(lp.Character)) then return false end
-
-    local part = chestPart(obj)
-    if part and isInsideBase(part.Position) then return false end
-
-    if obj:GetAttribute("Open") == true
-        or obj:GetAttribute("Opened") == true
-        or obj:GetAttribute("Looted") == true
-        or obj:GetAttribute("Empty") == true then
-        return false
-    end
-
-    local prompt = obj:FindFirstChildOfClass("ProximityPrompt")
-        or obj:FindFirstChildWhichIsA("ProximityPrompt", true)
-    if prompt then
-        if not prompt.Enabled then return false end
-        local text = ((prompt.ObjectText or "") .. " " .. (prompt.ActionText or "")):lower()
-        if text:find("open") or text:find("abrir") or text:find("crate") or text:find("chest") then
-            return true
-        end
-    end
-
-    if obj:GetAttribute("Crate") == true then return true end
-    if obj.Parent and obj.Parent.Name == "Crates" then return true end
-    return false
-end
-
-local function registerChest(item)
-    if not item or not item.Parent then return end
-    local ok, isChest = pcall(isChestModel, item)
-    if ok and isChest and not KnownChests[item] then
-        local part = chestPart(item)
-        if part and not isInsideBase(part.Position) then
-            KnownChests[item] = { Instance = item, Part = part, Name = item.Name }
-        end
-    end
-end
-
-local function scanLoadedChests()
-    local mapFolder = workspace:FindFirstChild("Map")
-    local cratesFolder = mapFolder and mapFolder:FindFirstChild("Crates")
-    if cratesFolder then
-        for _, c in ipairs(cratesFolder:GetChildren()) do registerChest(c) end
-    end
-    for _, container in ipairs({workspace:FindFirstChild("Structures"), mapFolder}) do
-        if container then
-            for _, desc in ipairs(container:GetChildren()) do
-                registerChest(desc)
-            end
-        end
-    end
-end
-
-task.spawn(function()
-    local mapFolder = workspace:FindFirstChild("Map")
-    local cratesFolder = mapFolder and mapFolder:FindFirstChild("Crates")
-    if cratesFolder then
-        cratesFolder.ChildAdded:Connect(registerChest)
-        for _, c in ipairs(cratesFolder:GetChildren()) do registerChest(c) end
-    end
-    workspace.DescendantAdded:Connect(function(desc)
-        if desc.Parent and desc.Parent.Name == "Crates" then
-            registerChest(desc)
-        elseif desc:IsA("Model") then
-            registerChest(desc)
-        end
-    end)
-end)
-
-local function getNearestUnvisitedChest(currentPos, maxDist)
-    local best, shortest = nil, maxDist
-    for inst, data in pairs(KnownChests) do
-        if inst and inst.Parent and not VisitedChests[inst] then
-            local ok, isChest = pcall(isChestModel, inst)
-            if ok and isChest then
-                local part = data.Part
-                if part and part.Parent and not isInsideBase(part.Position) then
-                    local d = (part.Position - currentPos).Magnitude
-                    if d <= shortest then
-                        shortest = d
-                        best = { Instance = inst, Part = part, Pos = part.Position, Name = data.Name, Dist = d }
-                    end
-                else
-                    KnownChests[inst] = nil
-                end
-            else
-                VisitedChests[inst] = true -- ya abierto: no volver
-            end
-        end
-    end
-    return best
-end
-
--- Disparar un prompt una vez, con cuidado (restaura sus valores).
 local function firePromptOnce(prompt)
     if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then
         return false
@@ -418,54 +876,6 @@ local function firePromptOnce(prompt)
     return fired
 end
 
-local function lootChest(chest)
-    State.CurrentStatus = string.format("📦 Cofre cerrado a %d studs: '%s'", math.floor(chest.Dist), chest.Name)
-    flyMoveTo3D(chest.Pos, Config.FlySpeed, 3.5)
-    if not State.Running or State.Paused or State.ReturningToBase then return end
-
-    State.CurrentStatus = string.format("Rebuscando '%s'...", chest.Name)
-    local prompt = chest.Instance:FindFirstChildOfClass("ProximityPrompt")
-        or chest.Instance:FindFirstChildWhichIsA("ProximityPrompt", true)
-    if prompt and prompt.Enabled then
-        firePromptOnce(prompt)
-    end
-    task.wait(Config.ChestWaitTime)
-    VisitedChests[chest.Instance] = true
-    State.TotalChestsLooted = State.TotalChestsLooted + 1
-    log("Cofre saqueado: '%s' en %s (total %d)", chest.Name, tostring(chest.Pos), State.TotalChestsLooted)
-end
-
--- Waypoints de patrulla (de cofres.lua)
-local function getEffectiveMapRadius()
-    local rawRadius = workspace:GetAttribute("MapRadius") or workspace:GetAttribute("WorldRadius")
-    if rawRadius and type(rawRadius) == "number" then
-        if rawRadius < 100 then
-            return math.clamp(rawRadius * 32, 700, 2200)
-        else
-            return math.clamp(rawRadius, 700, 2500)
-        end
-    end
-    return Config.MapBoundaryRadius
-end
-
-local function buildExplorationWaypoints()
-    local maxRadius = getEffectiveMapRadius()
-    local gen = workspace:FindFirstChild("Generator") or workspace:FindFirstChild("Center")
-    local center = (gen and gen:IsA("BasePart") and gen.Position) or BaseCenter
-    local waypoints = {}
-    local rMid = math.max(BASE_SAFE_RADIUS + 80, maxRadius * 0.55)
-    for angle = 0, 315, 45 do
-        local rad = math.rad(angle)
-        table.insert(waypoints, Vector3.new(center.X + math.cos(rad) * maxRadius, 18, center.Z + math.sin(rad) * maxRadius))
-    end
-    for angle = 22.5, 337.5, 45 do
-        local rad = math.rad(angle)
-        table.insert(waypoints, Vector3.new(center.X + math.cos(rad) * rMid, 18, center.Z + math.sin(rad) * rMid))
-    end
-    return waypoints
-end
-
--- ==============================================================================
 -- TRUCKS: salud (saltar.lua getTruckHealth) y registro persistente
 -- (detectorauto.lua: Model "truck", ancla DriveSeat, dedupe por posicion)
 -- ==============================================================================
@@ -839,220 +1249,44 @@ local function attemptTruckRepair(target)
     end
 end
 
--- ==============================================================================
--- APAGADO / RETORNO
--- ==============================================================================
-local function executeImmediateStopAndClean()
-    State.Running = false
-    State.Paused = false
-    State.NoclipEnabled = false
-    State.ReturningToBase = false
-    removeAllModifications()
-    State.CurrentStatus = "Detenido. Modificaciones eliminadas (personaje normal)."
-    log("STOP manual. Cofres=%d trucks reparados=%d intentos=%d",
-        State.TotalChestsLooted, State.TotalTrucksRepaired, State.TotalTruckAttempts)
-end
-
-local function executeReturnToBaseAndShutdown()
-    if not State.Running then
-        State.Running = true
-        secureFlightStart()
-        State.NoclipEnabled = true
-    end
-    State.ReturningToBase = true
-    State.CurrentStatus = "🚀 Volviendo a la base..."
-    flyMoveTo3D(BaseCenter + Vector3.new(0, 3.5, 0), Config.FlySpeed, 4.0)
-    executeImmediateStopAndClean()
-    State.CurrentStatus = "🟢 En base: todo apagado."
-end
 
 -- ==============================================================================
--- GUI NATIVA (estilo cofres.lua, sin Fluent)
+-- 7. BUCLE PRINCIPAL DE NAVEGACIÓN
 -- ==============================================================================
-local GuiParent = (gethui and gethui()) or CoreGui:FindFirstChild("RobloxGui") or lp:WaitForChild("PlayerGui")
-local oldGui = GuiParent:FindFirstChild("CofresYAutosGui")
-if oldGui then oldGui:Destroy() end
 
-local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "CofresYAutosGui"
-ScreenGui.ResetOnSpawn = false
-ScreenGui.Parent = GuiParent
+local function getNearestUnvisitedChestNearby(currentPos, maxDist)
+    local best = nil
+    local shortest = maxDist
 
-local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0, 440, 0, 430)
-MainFrame.Position = UDim2.new(0.5, -220, 0.5, -215)
-MainFrame.BackgroundColor3 = Color3.fromRGB(15, 17, 23)
-MainFrame.Active = true
-MainFrame.Draggable = true
-MainFrame.Parent = ScreenGui
-local MainCorner = Instance.new("UICorner")
-MainCorner.CornerRadius = UDim.new(0, 10)
-MainCorner.Parent = MainFrame
-
-local TitleBar = Instance.new("TextLabel")
-TitleBar.Size = UDim2.new(1, 0, 0, 36)
-TitleBar.BackgroundColor3 = Color3.fromRGB(24, 28, 38)
-TitleBar.Text = "  📦🚚 COFRES Y AUTOS V1 (truck destruido = reparar)"
-TitleBar.TextColor3 = Color3.fromRGB(255, 170, 0)
-TitleBar.TextSize = 11
-TitleBar.Font = Enum.Font.GothamBold
-TitleBar.TextXAlignment = Enum.TextXAlignment.Left
-TitleBar.Parent = MainFrame
-local TitleCorner = Instance.new("UICorner")
-TitleCorner.CornerRadius = UDim.new(0, 10)
-TitleCorner.Parent = TitleBar
-
-local StatusBox = Instance.new("TextLabel")
-StatusBox.Size = UDim2.new(1, -20, 0, 84)
-StatusBox.Position = UDim2.new(0, 10, 0, 44)
-StatusBox.BackgroundColor3 = Color3.fromRGB(10, 12, 16)
-StatusBox.TextColor3 = Color3.fromRGB(0, 255, 170)
-StatusBox.TextSize = 10
-StatusBox.Font = Enum.Font.Code
-StatusBox.TextXAlignment = Enum.TextXAlignment.Left
-StatusBox.TextYAlignment = Enum.TextYAlignment.Top
-StatusBox.TextWrapped = true
-StatusBox.Text = "Iniciando sistema..."
-StatusBox.Parent = MainFrame
-local StatusCorner = Instance.new("UICorner")
-StatusCorner.CornerRadius = UDim.new(0, 6)
-StatusCorner.Parent = StatusBox
-
-local function createBtn(text, color, pos, size, callback)
-    local btn = Instance.new("TextButton")
-    btn.Size = size
-    btn.Position = pos
-    btn.BackgroundColor3 = color
-    btn.Text = text
-    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    btn.TextSize = 10
-    btn.Font = Enum.Font.GothamBold
-    btn.Parent = MainFrame
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 6)
-    corner.Parent = btn
-    btn.MouseButton1Click:Connect(callback)
-    return btn
-end
-
-createBtn("▶ INICIAR", Color3.fromRGB(30, 150, 70), UDim2.new(0, 10, 0, 136), UDim2.new(0.48, -5, 0, 38), function()
-    if State.Running then return end
-    State.Running = true
-    State.Paused = false
-    State.NoclipEnabled = false
-    State.ReturningToBase = false
-    State.PatrolStep = 1
-    table.clear(VisitedChests)
-    logHeader()
-    log("Inicio: cofres=%s trucks=%s", tostring(State.ChestsEnabled), tostring(State.TrucksEnabled))
-    State.CurrentStatus = "Iniciando fly seguro..."
-    secureFlightStart()
-    task.spawn(function()
-        for s = 3, 1, -1 do
-            if not State.Running then break end
-            State.CurrentStatus = string.format("Fly activo. Noclip en %ds...", s)
-            task.wait(1)
+    for inst, data in pairs(KnownChests) do
+        if inst and inst.Parent and not VisitedChests[inst] then
+            if isChestModel(inst) then
+                local part = data.Part
+                if part and part.Parent and not isInsideBase(part.Position) then
+                    local d = (part.Position - currentPos).Magnitude
+                    if d <= shortest then
+                        shortest = d
+                        best = {
+                            Instance = inst,
+                            Part = part,
+                            Pos = part.Position,
+                            Name = data.Name,
+                            Dist = d
+                        }
+                    end
+                else
+                    KnownChests[inst] = nil
+                end
+            else
+                VisitedChests[inst] = true
+            end
         end
-        if State.Running then
-            State.NoclipEnabled = true
-            State.CurrentStatus = "Explorando: cofres + trucks destruidos..."
-        end
-    end)
-end)
-
-createBtn("🏠 BASE Y APAGAR", Color3.fromRGB(40, 130, 80), UDim2.new(0.52, 0, 0, 136), UDim2.new(0.48, -10, 0, 38), executeReturnToBaseAndShutdown)
-
-local ChestsBtn
-ChestsBtn = createBtn("📦 COFRES: ON", Color3.fromRGB(180, 110, 20), UDim2.new(0, 10, 0, 182), UDim2.new(0.48, -5, 0, 34), function()
-    State.ChestsEnabled = not State.ChestsEnabled
-    ChestsBtn.Text = State.ChestsEnabled and "📦 COFRES: ON" or "📦 COFRES: OFF"
-    ChestsBtn.BackgroundColor3 = State.ChestsEnabled and Color3.fromRGB(180, 110, 20) or Color3.fromRGB(45, 50, 65)
-    log("Toggle cofres: %s", tostring(State.ChestsEnabled))
-end)
-
-local TrucksBtn
-TrucksBtn = createBtn("🚚 TRUCKS: ON", Color3.fromRGB(160, 90, 10), UDim2.new(0.52, 0, 0, 182), UDim2.new(0.48, -10, 0, 34), function()
-    State.TrucksEnabled = not State.TrucksEnabled
-    TrucksBtn.Text = State.TrucksEnabled and "🚚 TRUCKS: ON" or "🚚 TRUCKS: OFF"
-    TrucksBtn.BackgroundColor3 = State.TrucksEnabled and Color3.fromRGB(160, 90, 10) or Color3.fromRGB(45, 50, 65)
-    log("Toggle trucks: %s", tostring(State.TrucksEnabled))
-end)
-
--- STOP de emergencia: grande y rojo
-createBtn("🛑 STOP DE EMERGENCIA", Color3.fromRGB(200, 30, 40), UDim2.new(0, 10, 0, 224), UDim2.new(1, -20, 0, 40), executeImmediateStopAndClean)
-
-createBtn("⏸ PAUSA / REANUDAR", Color3.fromRGB(60, 65, 80), UDim2.new(0, 10, 0, 272), UDim2.new(0.48, -5, 0, 32), function()
-    if State.Running then
-        State.Paused = not State.Paused
-        State.CurrentStatus = State.Paused and "Pausado manualmente" or "Reanudado"
     end
-end)
 
-createBtn("📋 COPIAR DATOS", Color3.fromRGB(40, 130, 80), UDim2.new(0.52, 0, 0, 272), UDim2.new(0.48, -10, 0, 32), function()
-    local data = table.concat(LogLines, "\n")
-    if data == "" then
-        State.CurrentStatus = "Sin datos todavia. Inicia primero."
-        return
-    end
-    local copied = false
-    pcall(function()
-        if setclipboard then setclipboard(data); copied = true
-        elseif toclipboard then toclipboard(data); copied = true end
-    end)
-    State.CurrentStatus = copied and "✅ Datos copiados. Pegamelos en el chat."
-        or "⚠️ No pude copiar (executor sin setclipboard)."
-end)
-
-local CooldownBtn
-local function refreshCooldownBtn()
-    CooldownBtn.Text = string.format("⏳ REINTENTO TRUCK: %d MIN (click +5)", math.floor(Config.TruckRetryCooldown / 60))
+    return best
 end
-CooldownBtn = createBtn("", Color3.fromRGB(35, 40, 50), UDim2.new(0, 10, 0, 312), UDim2.new(1, -20, 0, 30), function()
-    Config.TruckRetryCooldown = Config.TruckRetryCooldown + 300
-    if Config.TruckRetryCooldown > 1800 then Config.TruckRetryCooldown = 300 end
-    refreshCooldownBtn()
-    log("Cooldown de reintento truck: %ds", Config.TruckRetryCooldown)
-end)
-refreshCooldownBtn()
 
-createBtn("🔄 RE-ESCANEAR TRUCKS", Color3.fromRGB(35, 40, 50), UDim2.new(0, 10, 0, 350), UDim2.new(0.48, -5, 0, 30), function()
-    task.spawn(function()
-        scanTrucks(true)
-        State.CurrentStatus = string.format("Trucks registrados: %d", #TruckRegistry)
-        log("Re-escaneo manual: %d trucks registrados", #TruckRegistry)
-    end)
-end)
-
-createBtn("🧹 LIMPIAR REGISTRO", Color3.fromRGB(35, 40, 50), UDim2.new(0.52, 0, 0, 350), UDim2.new(0.48, -10, 0, 30), function()
-    table.clear(LogLines)
-    logHeader()
-    State.CurrentStatus = "Registro limpio."
-end)
-
-local FloatBtn = Instance.new("TextButton")
-FloatBtn.Size = UDim2.new(0, 48, 0, 48)
-FloatBtn.Position = UDim2.new(0.04, 0, 0.40, 0)
-FloatBtn.BackgroundColor3 = Color3.fromRGB(220, 120, 20)
-FloatBtn.Text = "📦🚚\nAUTO"
-FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-FloatBtn.TextSize = 10
-FloatBtn.Font = Enum.Font.GothamBold
-FloatBtn.Active = true
-FloatBtn.Draggable = true
-FloatBtn.Parent = ScreenGui
-local FloatCorner = Instance.new("UICorner")
-FloatCorner.CornerRadius = UDim.new(1, 0)
-FloatCorner.Parent = FloatBtn
-FloatBtn.MouseButton1Click:Connect(function()
-    MainFrame.Visible = not MainFrame.Visible
-end)
-
--- ==============================================================================
--- BUCLE PRINCIPAL
--- Prioridad: truck destruido cercano > cofre cercano > patrulla.
--- ==============================================================================
 task.spawn(function()
-    local lastTruckScan = 0
     while true do
         task.wait(0.3)
 
@@ -1062,58 +1296,81 @@ task.spawn(function()
                 continue
             end
 
-            local hum = getHumanoid()
-            if hum and hum.Health <= 0 then
-                State.CurrentStatus = "💀 Personaje muerto: esperando respawn..."
-                task.wait(1)
-                continue
-            end
-
             local root = getRootPart()
             local myPos = root and root.Position or BaseCenter
 
-            -- Re-escaneo periodico de trucks (streaming), acotado.
-            if State.TrucksEnabled and tick() - lastTruckScan > 20 then
-                lastTruckScan = tick()
-                task.spawn(scanTrucks)
-            end
+            -- MODO FUEL
+            if State.FuelOnlyMode then
+                local fuelTarget = getNearestBaseFuelCan(myPos)
+                if fuelTarget then
+                    State.CurrentStatus = string.format("⛽ Yendo a galón (%d studs)...", math.floor(fuelTarget.Dist))
+                    flyMoveTo3D(fuelTarget.Pos, State.FlySpeed, 2.8)
 
-            local truckTarget = State.TrucksEnabled
-                and getNearestDestroyedTruck(myPos, Config.TruckScanRadius) or nil
-
-            if truckTarget then
-                local ok, err = pcall(attemptTruckRepair, truckTarget)
-                if not ok then
-                    log("ERROR en intento truck #%d: %s (cooldown aplicado)",
-                        truckTarget.Entry.Id, tostring(err))
-                    truckTarget.Entry.State = "cooldown"
-                    truckTarget.Entry.CooldownUntil = tick() + Config.TruckRetryCooldown
-                end
-            else
-                local chest = nil
-                if State.ChestsEnabled then
-                    scanLoadedChests()
-                    chest = getNearestUnvisitedChest(myPos, Config.NearbyRadarRadius)
-                end
-
-                if chest then
-                    local ok, err = pcall(lootChest, chest)
-                    if not ok then
-                        log("ERROR saqueando cofre '%s': %s", chest.Name, tostring(err))
-                        VisitedChests[chest.Instance] = true
+                    if PickUpRemote and fuelTarget.Instance and fuelTarget.Instance.Parent then
+                        pcall(function() PickUpRemote:FireServer(fuelTarget.Instance) end)
                     end
+
+                    PassedItemsCooldown[fuelTarget.Instance] = tick() + 10
+                    State.TotalItemsCollected = State.TotalItemsCollected + 1
+                else
+                    State.CurrentStatus = string.format("⛽ Sin galones en radio exterior (%d studs).", State.FuelScanRadius)
+                    task.wait(1.0)
+                end
+
+            -- MODO EXPEDICIÓN
+            else
+                scanLoadedChestsAroundPlayer()
+                scanTrucks(false)
+
+                local truckTarget = State.TrucksEnabled and getNearestDestroyedTruck(myPos, Config.TruckScanRadius) or nil
+                if truckTarget then
+                    attemptTruckRepair(truckTarget)
+                end
+
+                local nearbyChest = (not truckTarget) and getNearestUnvisitedChestNearby(myPos, State.NearbyRadarRadius) or nil
+
+                if nearbyChest then
+                    State.CurrentStatus = string.format("📦 Cofre CERRADO a %d studs: '%s'", math.floor(nearbyChest.Dist), nearbyChest.Name)
+                    flyMoveTo3D(nearbyChest.Pos, State.FlySpeed, 3.5)
+
+                    if State.Running and not State.Paused and not State.ReturningToBase then
+                        State.CurrentStatus = string.format("Rebuscando '%s' (1s)...", nearbyChest.Name)
+                        task.wait(State.ChestWaitTime)
+                        VisitedChests[nearbyChest.Instance] = true
+                        State.TotalChestsLooted = State.TotalChestsLooted + 1
+                    end
+
+                elseif State.CollectDroppedItems and getNearestLootItem(myPos, State.ItemRadarRadius) then
+                    local loot = getNearestLootItem(myPos, State.ItemRadarRadius)
+                    if loot then
+                        State.CurrentStatus = string.format("⚡ Pasando por: '%s' (0s)...", loot.Name)
+                        flyMoveTo3D(loot.Pos, State.FlySpeed, 2.8)
+
+                        if PickUpRemote and loot.Instance and loot.Instance.Parent then
+                            pcall(function() PickUpRemote:FireServer(loot.Instance) end)
+                        end
+
+                        PassedItemsCooldown[loot.Instance] = tick() + 15
+                        State.TotalItemsCollected = State.TotalItemsCollected + 1
+                    end
+
                 else
                     local waypoints = buildExplorationWaypoints()
                     if #waypoints > 0 then
                         if State.PatrolStep > #waypoints then
-                            State.PatrolStep = 1
+                            if State.LoopAll then
+                                State.PatrolStep = 1
+                            else
+                                executeReturnToBaseAndShutdown()
+                                continue
+                            end
                         end
+
                         local targetWp = waypoints[State.PatrolStep]
-                        local distToWp = (Vector3.new(targetWp.X, 0, targetWp.Z)
-                            - Vector3.new(myPos.X, 0, myPos.Z)).Magnitude
-                        State.CurrentStatus = string.format("🚀 Explorando punto #%d/%d (%d studs)...",
-                            State.PatrolStep, #waypoints, math.floor(distToWp))
-                        local reached = flyMoveTo3D(targetWp, Config.FlySpeed, 25.0)
+                        local distToWp = (Vector3.new(targetWp.X, 0, targetWp.Z) - Vector3.new(myPos.X, 0, myPos.Z)).Magnitude
+
+                        State.CurrentStatus = string.format("🚀 Explorando hacia Punto #%d/%d (%d studs)...", State.PatrolStep, #waypoints, math.floor(distToWp))
+                        local reached = flyMoveTo3D(targetWp, State.FlySpeed, 25.0)
                         if reached or distToWp <= 28.0 then
                             State.PatrolStep = State.PatrolStep + 1
                         end
@@ -1126,59 +1383,99 @@ task.spawn(function()
     end
 end)
 
--- Monitor de estado
+-- Monitor visual de estado
 task.spawn(function()
     while true do
         task.wait(0.3)
-        local cooldownCount = 0
-        for _, entry in ipairs(TruckRegistry) do
-            if entry.State == "cooldown" then cooldownCount = cooldownCount + 1 end
-        end
         StatusBox.Text = string.format(
-            "ESTADO: %s\nCofres: %s | Trucks: %s | reintento: %d min\n" ..
-            "Cofres saqueados: %d | Trucks reparados: %d | intentos: %d\n" ..
-            "Trucks registrados: %d | en cooldown: %d | lineas de registro: %d",
+            "ESTADO: %s\n" ..
+            "Filtro de Basura (25 ítems): %s\n" ..
+            "Modo Fuel Exterior: %s (%d-%d studs)\n" ..
+            "Cofres Cerrados Saqueados: %d | Ítems: %d",
             State.CurrentStatus,
-            State.ChestsEnabled and "ON" or "OFF",
-            State.TrucksEnabled and "ON" or "OFF",
-            math.floor(Config.TruckRetryCooldown / 60),
-            State.TotalChestsLooted, State.TotalTrucksRepaired, State.TotalTruckAttempts,
-            #TruckRegistry, cooldownCount, #LogLines)
+            State.FilterBlacklist and "ACTIVADO" or "DESACTIVADO",
+            State.FuelOnlyMode and "ACTIVADO" or "DESACTIVADO",
+            BASE_SAFE_RADIUS,
+            State.FuelScanRadius,
+            State.TotalChestsLooted,
+            State.TotalItemsCollected
+        )
     end
 end)
 
-logHeader()
-log("Script cargado. Pulsa INICIAR. Trucks registrados al cargar: %d", #TruckRegistry)
-
--- TELETRANSPORTADOR DE CHATARRA ZHUB (de spider, alcance 12, a base)
-local zhubOn=true; local zhubRecientes={}
-local guiZ=Instance.new("ScreenGui"); guiZ.Name="ZhubHud"; guiZ.ResetOnSpawn=false; guiZ.Parent=lp.PlayerGui
-local btnZ=Instance.new("TextButton"); btnZ.Size=UDim2.new(0,54,0,54); btnZ.Position=UDim2.new(1,-70,0,260); btnZ.Text="ZHUB"; btnZ.Font=Enum.Font.GothamBold; btnZ.TextColor3=Color3.new(1,1,1); btnZ.BackgroundColor3=Color3.fromRGB(30,150,70); btnZ.Parent=guiZ
-local esquinaZ=Instance.new("UICorner"); esquinaZ.CornerRadius=UDim.new(1,0); esquinaZ.Parent=btnZ
-btnZ.MouseButton1Click:Connect(function() zhubOn=not zhubOn; btnZ.BackgroundColor3=zhubOn and Color3.fromRGB(30,150,70) or Color3.fromRGB(90,40,40); log("Teletransportador ZHUB: "..(zhubOn and "ON" or "OFF")) end)
-task.spawn(function()
-  while true do
-    task.wait(0.12)
-    if zhubOn then
-      local root=getRootPart(); local dropped=workspace:FindFirstChild("DroppedItems")
-      if root and dropped then
-        local enviados=0
-        for _,item in ipairs(dropped:GetChildren()) do
-          if enviados>=4 then break end
-          local n=item.Name:lower(); local itemType=tostring(item:GetAttribute("ItemType") or ""):lower()
-          local drag=item:FindFirstChild("ItemDrag",true) or item:FindFirstChildWhichIsA("DragDetector",true)
-          local esRecurso=drag and itemType~="food" and not n:find("carrot") and (((n=="fuel" or n=="refined fuel" or n:find("fuel") or n:find("gas")) and not n:find("mask")) or n:find("scrap") or n:find("refined metal") or n:find("metal") or n:find("chatarra") or n:find("barrel") or n:find("sheet") or itemType=="resource")
-          if esRecurso and not (zhubRecientes[item] and tick()<zhubRecientes[item]) then
-            local parte=item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
-            if parte and (parte.Position-root.Position).Magnitude<=12 and Vector3.new(parte.Position.X,0,parte.Position.Z).Magnitude>45 then
-              zhubRecientes[item]=tick()+0.15; enviados=enviados+1
-              if item:IsA("Model") then for _,p in ipairs(item:GetDescendants()) do if p:IsA("BasePart") then p.Anchored=false end end; item:PivotTo(CFrame.new(8+(math.random()-0.5)*4,2.6,29.4+(math.random()-0.5)*4))
-              else parte.Anchored=false; parte.CFrame=CFrame.new(8+(math.random()-0.5)*4,2.6,29.4+(math.random()-0.5)*4) end
-              parte.AssemblyLinearVelocity=Vector3.zero; parte.AssemblyAngularVelocity=Vector3.zero
-            end
-          end
+-- ==============================================================================
+-- AGREGADO: TELETRANSPORTADOR ZHUB EXACTO DE SPIDER (siempre activo)
+-- Radio 12, pulso 0.12, entrega en base (8, 2.6, 29.4), filtros isMovableResource.
+-- ==============================================================================
+local ZHUB_DELIVERY_POINT = Vector3.new(8.0, 2.6, 29.4)
+local zhubRecientes = {}
+local function isMovableResource(entity)
+    if not entity or not entity.Parent then return false end
+    local n = entity.Name:lower()
+    local itemType = tostring(entity:GetAttribute("ItemType") or ""):lower()
+    if itemType == "food" or n:find("carrot") then return false end
+    local dragDetector = entity:FindFirstChild("ItemDrag", true) or entity:FindFirstChildWhichIsA("DragDetector", true)
+    if not dragDetector then return false end
+    local isFuel = (n == "fuel" or n == "refined fuel" or n:find("fuel") or n:find("gas")) and not n:find("mask")
+    local isMetalOrScrap = n:find("scrap") or n:find("refined metal") or n:find("metal") or n:find("chatarra") or n:find("barrel") or n:find("sheet")
+    local isResource = (itemType == "resource")
+    if isFuel then return true end
+    if isMetalOrScrap then return true end
+    if isResource then return true end
+    return false
+end
+local function pulseItemDirectlyToZHUBBase(targetEntity, mainPart)
+    if not targetEntity or not targetEntity.Parent or not mainPart or not mainPart.Parent then return end
+    if targetEntity:IsA("Model") then
+        for _, p in ipairs(targetEntity:GetDescendants()) do
+            if p:IsA("BasePart") then p.Anchored = false end
         end
-      end
+    elseif targetEntity:IsA("BasePart") then
+        targetEntity.Anchored = false
     end
-  end
+    local spreadX = (math.random() - 0.5) * 4.0
+    local spreadZ = (math.random() - 0.5) * 4.0
+    local targetDest = ZHUB_DELIVERY_POINT + Vector3.new(spreadX, 0, spreadZ)
+    local targetCF = CFrame.new(targetDest)
+    if targetEntity:IsA("Model") then
+        targetEntity:PivotTo(targetCF)
+    else
+        mainPart.CFrame = targetCF
+    end
+    mainPart.AssemblyLinearVelocity = Vector3.zero
+    mainPart.AssemblyAngularVelocity = Vector3.zero
+end
+task.spawn(function()
+    while true do
+        task.wait(0.12)
+        local root = getRootPart()
+        local droppedFolder = workspace:FindFirstChild("DroppedItems")
+        if droppedFolder and root then
+            local myPos = root.Position
+            local candidates = {}
+            for _, item in ipairs(droppedFolder:GetChildren()) do
+                if not (zhubRecientes[item] and tick() < zhubRecientes[item]) then
+                    if isMovableResource(item) then
+                        local mainPart = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
+                        if mainPart then
+                            local iPos = mainPart.Position
+                            local distToMe = (iPos - myPos).Magnitude
+                            local distToDelivery = (Vector3.new(iPos.X, 0, iPos.Z) - Vector3.new(ZHUB_DELIVERY_POINT.X, 0, ZHUB_DELIVERY_POINT.Z)).Magnitude
+                            if distToDelivery > 45 and distToMe <= 12 then
+                                table.insert(candidates, { Entity = item, Part = mainPart, Dist = distToMe })
+                            end
+                        end
+                    end
+                end
+            end
+            table.sort(candidates, function(a, b) return a.Dist < b.Dist end)
+            local countToProcess = math.min(#candidates, 4)
+            for i = 1, countToProcess do
+                local c = candidates[i]
+                zhubRecientes[c.Entity] = tick() + 0.15
+                task.spawn(function() pulseItemDirectlyToZHUBBase(c.Entity, c.Part) end)
+            end
+        end
+    end
 end)
+log("Cofres completo listo: original V5.2 + trucks destruidos + ZHUB siempre activo.")
