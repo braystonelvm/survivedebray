@@ -1,5 +1,5 @@
 -- ==============================================================================
--- REGISTRADOR FORENSE V2: REPAIR HAMMER (REPARACIÓN REAL + REMOTES + OBJETIVO)
+-- REGISTRADOR FORENSE V3: REPAIR HAMMER (FOTO DE OBJETOS + VALUEBASE + BILLBOARD)
 -- ==============================================================================
 
 local Players = game:GetService("Players")
@@ -19,9 +19,9 @@ local Recorder = {
     StartTime = 0,
     Logs = {},
     AnimCount = 0,
-    RemoteCount = 0,
     DeltaCount = 0,
-    HookedModels = {}
+    SnapCount = 0,
+    HookedInsts = {}
 }
 
 local UIStatusLabel = nil
@@ -40,82 +40,117 @@ local function addLog(tag, msg)
     if UIStatusLabel then UIStatusLabel.Text = line end
     if UICounterLabel then
         UICounterLabel.Text = string.format(
-            "Eventos: %d | RepairAnim: %d | Remotes: %d | Cambios: %d",
-            #Recorder.Logs, Recorder.AnimCount, Recorder.RemoteCount, Recorder.DeltaCount
+            "Eventos: %d | RepairAnim: %d | Fotos: %d | Cambios: %d",
+            #Recorder.Logs, Recorder.AnimCount, Recorder.SnapCount, Recorder.DeltaCount
         )
     end
 end
 
--- ==============================================================================
--- 1. INTERCEPTAR REMOTE "Repair" SI EL EJECUTOR LO PERMITE (0% LAG)
--- ==============================================================================
-if not _G.RepairHookInstalled and hookmetamethod and getnamecallmethod then
-    _G.RepairHookInstalled = true
-    local oldNamecall
-    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-        local method = getnamecallmethod()
-        if Recorder.Active and method == "FireServer" and typeof(self) == "Instance" then
-            if self.Name == "Repair" or self.Name == "Deconstruct" then
-                local args = {...}
-                local formattedArgs = {}
-                for i, a in ipairs(args) do
-                    if typeof(a) == "Instance" then
-                        table.insert(formattedArgs, string.format("%s (%s)", a.Name, a:GetFullName()))
-                    else
-                        table.insert(formattedArgs, tostring(a))
-                    end
-                end
-                Recorder.RemoteCount = Recorder.RemoteCount + 1
-                task.spawn(function()
-                    addLog("REMOTE_" .. self.Name:upper(), string.format(
-                        "Args=[%s]",
-                        (#formattedArgs > 0 and table.concat(formattedArgs, " | ") or "Vacío")
-                    ))
-                end)
-            end
-        end
-        return oldNamecall(self, ...)
-    end)
+local function getAttrsStr(inst)
+    local attrs = inst:GetAttributes()
+    local out = {}
+    for k, v in pairs(attrs) do
+        table.insert(out, tostring(k) .. "=" .. tostring(v))
+    end
+    return (#out > 0) and ("{" .. table.concat(out, ", ") .. "}") or ""
 end
 
--- ==============================================================================
--- 2. VIGILAR ESTRUCTURAS CERCANAS (RADIO 20 STUDS)
--- ==============================================================================
-local function hookNearbyStructure(inst, Conns)
-    if not inst or Recorder.HookedModels[inst] then return end
-    if lp.Character and inst:IsDescendantOf(lp.Character) then return end
-    Recorder.HookedModels[inst] = true
+local function getValuesStr(inst)
+    local out = {}
+    for _, ch in ipairs(inst:GetChildren()) do
+        if ch:IsA("ValueBase") then
+            pcall(function()
+                table.insert(out, ch.Name .. "=" .. tostring(ch.Value))
+            end)
+        end
+    end
+    return (#out > 0) and ("[" .. table.concat(out, ", ") .. "]") or ""
+end
 
-    local lastVals = {}
+-- Toma una foto de los modelos/estructuras cercanas (<= 14 studs) en el instante exacto del martillazo
+local function snapshotNearby(rPos)
+    Recorder.SnapCount = Recorder.SnapCount + 1
+    local overlap = OverlapParams.new()
+    overlap.FilterType = Enum.RaycastFilterType.Exclude
+    overlap.FilterDescendantsInstances = {lp.Character}
+
+    local parts = workspace:GetPartBoundsInRadius(rPos, 14, overlap)
+    local seenModels = {}
+    local found = 0
+
+    for _, p in ipairs(parts) do
+        local m = p:FindFirstAncestorOfClass("Model")
+        local target = (m and m ~= workspace) and m or p
+        if not seenModels[target] then
+            seenModels[target] = true
+            local aStr = getAttrsStr(target)
+            local vStr = getValuesStr(target)
+            if aStr ~= "" or vStr ~= "" or target:FindFirstChildOfClass("Humanoid") then
+                found = found + 1
+                local tPos = target:IsA("BasePart") and target.Position or target:GetPivot().Position
+                local dist = (tPos - rPos).Magnitude
+                addLog("NEAR_OBJ", string.format(
+                    "Obj='%s' | Ruta=%s | Dist=%.1f | Attrs=%s %s",
+                    target.Name, target:GetFullName(), dist, (aStr ~= "" and aStr or "{}"), vStr
+                ))
+            end
+        end
+        if found >= 12 then break end
+    end
+end
+
+-- Vigilar Attributes y ValueBase de cualquier objeto cercano
+local function hookObject(inst, Conns)
+    if not inst or Recorder.HookedInsts[inst] then return end
+    if lp.Character and inst:IsDescendantOf(lp.Character) then return end
+    Recorder.HookedInsts[inst] = true
+
+    local lastAttrs = {}
     for k, v in pairs(inst:GetAttributes()) do
-        if type(v) == "number" then lastVals[k] = v end
+        if type(v) == "number" then lastAttrs[k] = v end
     end
 
     table.insert(Conns, inst.AttributeChanged:Connect(function(attrName)
         if not Recorder.Active then return end
         local newVal = inst:GetAttribute(attrName)
         if type(newVal) == "number" then
-            local prev = lastVals[attrName]
-            lastVals[attrName] = newVal
+            local prev = lastAttrs[attrName]
+            lastAttrs[attrName] = newVal
             if prev and math.abs(newVal - prev) > 0.001 then
                 Recorder.DeltaCount = Recorder.DeltaCount + 1
-                local root = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
-                local tPos = inst:IsA("BasePart") and inst.Position or (inst:IsA("Model") and inst:GetPivot().Position)
-                local dist = (root and tPos) and (tPos - root.Position).Magnitude or -1
-                addLog("REPAIR_DELTA", string.format(
-                    "Obj='%s' (%s) | %s: %.2f -> %.2f (Δ%+.2f) | Dist=%.1f",
-                    inst.Name, inst:GetFullName(), attrName, prev, newVal, (newVal - prev), dist
+                addLog("ATTR_DELTA", string.format(
+                    "Obj='%s' | %s: %.2f -> %.2f (Δ%+.2f)",
+                    inst.Name, attrName, prev, newVal, (newVal - prev)
                 ))
             end
         else
-            addLog("OBJ_ATTR", string.format("Obj='%s' | %s = %s", inst.Name, attrName, tostring(newVal)))
+            Recorder.DeltaCount = Recorder.DeltaCount + 1
+            addLog("ATTR_CHG", string.format("Obj='%s' | %s=%s", inst.Name, attrName, tostring(newVal)))
         end
     end))
+
+    for _, ch in ipairs(inst:GetChildren()) do
+        if ch:IsA("ValueBase") then
+            local ok, prevVal = pcall(function() return ch.Value end)
+            if ok then
+                table.insert(Conns, ch.Changed:Connect(function(newVal)
+                    if not Recorder.Active then return end
+                    Recorder.DeltaCount = Recorder.DeltaCount + 1
+                    if type(prevVal) == "number" and type(newVal) == "number" then
+                        addLog("VAL_DELTA", string.format(
+                            "Obj='%s' | %s: %.2f -> %.2f (Δ%+.2f)",
+                            inst.Name, ch.Name, prevVal, newVal, (newVal - prevVal)
+                        ))
+                    else
+                        addLog("VAL_CHG", string.format("Obj='%s' | %s=%s", inst.Name, ch.Name, tostring(newVal)))
+                    end
+                    prevVal = newVal
+                end))
+            end
+        end
+    end
 end
 
--- ==============================================================================
--- 3. CONTROL PLAY / STOP / COPIAR
--- ==============================================================================
 local Conns = {}
 
 local function disconnectAll()
@@ -129,18 +164,17 @@ local function startRecording()
     disconnectAll()
     Recorder.Logs = {}
     Recorder.AnimCount = 0
-    Recorder.RemoteCount = 0
     Recorder.DeltaCount = 0
-    Recorder.HookedModels = {}
+    Recorder.SnapCount = 0
+    Recorder.HookedInsts = {}
     Recorder.StartTime = tick()
     Recorder.Active = true
 
     local char = lp.Character
     local root = char and char:FindFirstChild("HumanoidRootPart")
     local hum = char and char:FindFirstChildOfClass("Humanoid")
-    addLog("START", string.format("V2 iniciada | TuPos=%s", root and fmtVec(root.Position) or "N/A"))
+    addLog("START", string.format("V3 iniciada | TuPos=%s", root and fmtVec(root.Position) or "N/A"))
 
-    -- Detectar exactamente cuándo se reproduce RepairAnim / DeconstructAnim
     local animator = hum and hum:FindFirstChildOfClass("Animator")
     if animator then
         local lastAnimTime = 0
@@ -158,11 +192,15 @@ local function startRecording()
                     "#%d | dt=%.2fs | Speed=%.2f | TuPos=%s",
                     Recorder.AnimCount, dt, track.Speed, r and fmtVec(r.Position) or "N/A"
                 ))
+                if r then
+                    task.spawn(function()
+                        snapshotNearby(r.Position)
+                    end)
+                end
             end
         end))
     end
 
-    -- Escaneo ligero cada 0.5s de las piezas a <= 20 studs de ti
     task.spawn(function()
         local overlap = OverlapParams.new()
         overlap.FilterType = Enum.RaycastFilterType.Exclude
@@ -171,11 +209,12 @@ local function startRecording()
             local r = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
             if r then
                 overlap.FilterDescendantsInstances = {lp.Character}
-                local parts = workspace:GetPartBoundsInRadius(r.Position, 20, overlap)
+                local parts = workspace:GetPartBoundsInRadius(r.Position, 16, overlap)
                 for _, p in ipairs(parts) do
-                    hookNearbyStructure(p, Conns)
-                    if p.Parent and p.Parent:IsA("Model") and p.Parent ~= workspace then
-                        hookNearbyStructure(p.Parent, Conns)
+                    hookObject(p, Conns)
+                    local m = p:FindFirstAncestorOfClass("Model")
+                    if m and m ~= workspace then
+                        hookObject(m, Conns)
                     end
                 end
             end
@@ -186,8 +225,8 @@ end
 local function stopRecording()
     if Recorder.Active then
         addLog("STOP", string.format(
-            "Fin | Dur=%.2fs | RepairAnim=%d | Remotes=%d | Cambios=%d",
-            tick() - Recorder.StartTime, Recorder.AnimCount, Recorder.RemoteCount, Recorder.DeltaCount
+            "Fin | Dur=%.2fs | RepairAnim=%d | Fotos=%d | Cambios=%d",
+            tick() - Recorder.StartTime, Recorder.AnimCount, Recorder.SnapCount, Recorder.DeltaCount
         ))
         Recorder.Active = false
     end
@@ -197,9 +236,9 @@ end
 local function buildReportText()
     local out = {
         "==================================================================",
-        "REPORTE FORENSE V2: REPAIR HAMMER",
-        string.format("Eventos: %d | RepairAnim: %d | Remotes: %d | Cambios: %d",
-            #Recorder.Logs, Recorder.AnimCount, Recorder.RemoteCount, Recorder.DeltaCount),
+        "REPORTE FORENSE V3: REPAIR HAMMER (FOTOS + VALUES + ATTR)",
+        string.format("Eventos: %d | RepairAnim: %d | Fotos: %d | Cambios: %d",
+            #Recorder.Logs, Recorder.AnimCount, Recorder.SnapCount, Recorder.DeltaCount),
         "=================================================================="
     }
     for _, line in ipairs(Recorder.Logs) do
@@ -216,9 +255,6 @@ local function copyTextSafe(txt)
     return false
 end
 
--- ==============================================================================
--- 4. INTERFAZ FLOTANTE
--- ==============================================================================
 local GuiParent = gethui and gethui() or (CoreGui:FindFirstChild("RobloxGui") or lp:WaitForChild("PlayerGui"))
 local existing = GuiParent:FindFirstChild("HammerRepairScannerGui")
 if existing then existing:Destroy() end
@@ -232,7 +268,7 @@ local FloatBtn = Instance.new("TextButton")
 FloatBtn.Size = UDim2.new(0, 54, 0, 54)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.22, 0)
 FloatBtn.BackgroundColor3 = Color3.fromRGB(200, 125, 30)
-FloatBtn.Text = "🔨\nV2"
+FloatBtn.Text = "🔨\nV3"
 FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 FloatBtn.TextSize = 10
 FloatBtn.Font = Enum.Font.GothamBold
@@ -254,7 +290,7 @@ Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local TitleBar = Instance.new("TextLabel")
 TitleBar.Size = UDim2.new(1, 0, 0, 32)
 TitleBar.BackgroundColor3 = Color3.fromRGB(26, 31, 44)
-TitleBar.Text = "  🔨 ANALIZADOR V2: REPAIR HAMMER (REPARACIÓN REAL + REMOTES)"
+TitleBar.Text = "  🔨 ANALIZADOR V3: REPAIR HAMMER (FOTOS + VALUES)"
 TitleBar.TextColor3 = Color3.fromRGB(255, 195, 70)
 TitleBar.TextSize = 10
 TitleBar.Font = Enum.Font.GothamBold
@@ -266,7 +302,7 @@ UICounterLabel = Instance.new("TextLabel")
 UICounterLabel.Size = UDim2.new(1, -20, 0, 22)
 UICounterLabel.Position = UDim2.new(0, 10, 0, 38)
 UICounterLabel.BackgroundTransparency = 1
-UICounterLabel.Text = "Eventos: 0 | RepairAnim: 0 | Remotes: 0 | Cambios: 0"
+UICounterLabel.Text = "Eventos: 0 | RepairAnim: 0 | Fotos: 0 | Cambios: 0"
 UICounterLabel.TextColor3 = Color3.fromRGB(210, 220, 235)
 UICounterLabel.TextSize = 9
 UICounterLabel.Font = Enum.Font.Code
@@ -317,7 +353,7 @@ UIStatusLabel = Instance.new("TextLabel")
 UIStatusLabel.Size = UDim2.new(1, -12, 1, -8)
 UIStatusLabel.Position = UDim2.new(0, 6, 0, 4)
 UIStatusLabel.BackgroundTransparency = 1
-UIStatusLabel.Text = "Pulsa PLAY, equipa Repair Hammer y repara una estructura..."
+UIStatusLabel.Text = "Pulsa PLAY, repara una estructura y dale a COPIAR DATOS..."
 UIStatusLabel.TextColor3 = Color3.fromRGB(255, 215, 110)
 UIStatusLabel.TextSize = 9
 UIStatusLabel.Font = Enum.Font.Code
