@@ -1,4 +1,4 @@
--- REGISTRADOR MARTILLO V3 COPIADOR DE LINCOLN
+-- REGISTRADOR MARTILLO V4 FOTO COMO AUDITOR
 -- Espia como se usa el Repair Hammer a mano: inventario/tools y atributos,
 -- equipar/desequipar, activaciones, remotos FireServer/InvokeServer,
 -- prompts de reparacion cercanos, asiento/coche y acciones del muneco.
@@ -44,7 +44,7 @@ titulo.BackgroundColor3 = Color3.fromRGB(180, 110, 30)
 titulo.TextColor3 = Color3.new(1, 1, 1)
 titulo.Font = Enum.Font.GothamBold
 titulo.TextSize = 15
-titulo.Text = "🔨 REGISTRADOR MARTILLO V3 - copiador de lincoln"
+titulo.Text = "🔨 REGISTRADOR MARTILLO V4 - foto como AuditorNuclear"
 titulo.Parent = frame
 
 local caja = Instance.new("TextBox")
@@ -70,9 +70,9 @@ local function log(msg, forzar)
 		return
 	end
 	-- solo registro util: lo que entra aqui es lo que se copia, nada mas
-	table.insert(lineas, "[" .. hora() .. "] " .. msg)
+	table.insert(lineas, "[" .. hora() .. "] " .. tostring(msg))
 	if #lineas > 3000 then table.remove(lineas, 1) end
-	caja.Text = table.concat(lineas, "\n") -- inmediato, sin delay
+	pcall(function() caja.Text = table.concat(lineas, "\n") end) -- inmediato, sin delay
 end
 
 local function boton(texto, x, fila, color, fn)
@@ -190,32 +190,38 @@ end
 -- ===== inventario / tools =====
 local toolsVigiladas = {}
 
-local function describirTool(tool, donde, forzar)
-	log("🧰 TOOL '" .. tool.Name .. "' en " .. donde
-		.. " | ToolTip='" .. tostring(tool.ToolTip) .. "'"
-		.. " RequiresHandle=" .. tostring(tool.RequiresHandle)
-		.. " CanBeDropped=" .. tostring(tool.CanBeDropped)
-		.. " Enabled=" .. tostring(tool.Enabled), forzar)
-	log("   atributos: " .. atributos(tool), forzar)
+local function describirTool(tool, donde, forzar, report)
+	-- como AuditorNuclear de lincoln: colector local, se vuelca al final
+	local propio = report == nil
+	report = report or {}
+	local function anota(txt) table.insert(report, tostring(txt)) end
+	anota(string.format("🧰 TOOL [%s] en %s | ToolTip='%s' RequiresHandle=%s CanBeDropped=%s Enabled=%s",
+		tool.Name, tostring(donde), tostring(tool.ToolTip), tostring(tool.RequiresHandle),
+		tostring(tool.CanBeDropped), tostring(tool.Enabled)))
+	anota("   atributos: " .. atributos(tool))
 	local hijos = tool:GetDescendants()
-	log("   descendientes (" .. #hijos .. "):", forzar)
+	anota(string.format("   descendientes (%d):", #hijos))
 	for i, d in ipairs(hijos) do
 		if i > 40 then
-			log("   ... y " .. (#hijos - 40) .. " mas", forzar)
+			anota(string.format("   ... y %d mas", #hijos - 40))
 			break
 		end
 		local extra = ""
 		if d:IsA("ValueBase") then extra = " valor=" .. tostring(d.Value) end
 		if d:IsA("ProximityPrompt") then
-			extra = " Action='" .. d.ActionText .. "' Object='" .. d.ObjectText
-				.. "' Hold=" .. d.HoldDuration .. " Enabled=" .. tostring(d.Enabled)
+			extra = string.format(" Action='%s' Object='%s' Hold=%.1f Enabled=%s",
+				tostring(d.ActionText), tostring(d.ObjectText), d.HoldDuration, tostring(d.Enabled))
 		end
-		log("   - " .. d.ClassName .. " '" .. d.Name .. "' ruta=" .. d:GetFullName() .. extra, forzar)
+		anota(string.format("   - %s '%s' ruta=%s%s", d.ClassName, d.Name, d:GetFullName(), extra))
 		if esMartillo(tool) then
 			local a = atributos(d)
-			if a ~= "(sin atributos)" then log("     atributos: " .. a, forzar) end
+			if a ~= "(sin atributos)" then anota("     atributos: " .. a) end
 		end
 	end
+	if propio then
+		for _, linea in ipairs(report) do log(linea, forzar) end
+	end
+	return report
 end
 
 local function vigilarTool(tool)
@@ -246,55 +252,54 @@ local function vigilarTool(tool)
 	end
 end
 
+local fotoEnCurso = false
 local function fotoInventario(forzar)
-	log("===== FOTO INVENTARIO =====", forzar)
-	local okFoto, errFoto = pcall(function()
-		local ch = lp.Character
-		log("Personaje: " .. tostring(ch and ch.Name) .. " pos=" .. (raiz() and posTexto(raiz()) or "?"), forzar)
-		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-		if hum then
-			log("Humanoid: vida=" .. math.floor(hum.Health) .. "/" .. math.floor(hum.MaxHealth)
-				.. " Sit=" .. tostring(hum.Sit)
-				.. " SeatPart=" .. tostring(hum.SeatPart and hum.SeatPart:GetFullName()), forzar)
+	if fotoEnCurso then return end
+	fotoEnCurso = true
+	-- como scanWeaponsAndRemotes de AuditorNuclear: report local y un solo volcado
+	local report = {}
+	local function anota(txt) table.insert(report, tostring(txt)) end
+	anota("===== FOTO INVENTARIO =====")
+	local char = lp.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local bpFoto = lp:FindFirstChild("Backpack")
+	anota(string.format("Personaje: %s pos=%s", tostring(char and char.Name), raiz() and posTexto(raiz()) or "?"))
+	anota(string.format("  Vida Actual: %.1f / %.1f", hum and hum.Health or 0, hum and hum.MaxHealth or 100))
+	anota(string.format("  SeatPart: %s", tostring(hum and hum.SeatPart and hum.SeatPart:GetFullName())))
+	local totalTools = 0
+	local function inspectFolder(folder, locationName)
+		if not folder then
+			anota(string.format("Contenedor %s: no existe", locationName))
+			return
 		end
-		-- mochila fresca cada vez (la vieja puede quedar reemplazada al respawnear)
-		local mochila = lp:FindFirstChild("Backpack") or bp
-		local contenedores = { { mochila, "Backpack" }, { ch, "MANO/personaje" },
-			{ lp:FindFirstChild("StarterGear"), "StarterGear" } }
-		local totalTools = 0
-		for _, par in ipairs(contenedores) do
-			local cont, donde = par[1], par[2]
-			if not cont then
-				log("Contenedor " .. donde .. ": no existe", forzar)
-			else
-				local hijos = cont:GetChildren()
-				log("Contenedor " .. donde .. " (" .. cont:GetFullName() .. "): " .. #hijos .. " hijos", forzar)
-				for _, inst in ipairs(hijos) do
-					if inst:IsA("Tool") then
-						totalTools = totalTools + 1
-						local okT, errT = pcall(function()
-							vigilarTool(inst)
-							describirTool(inst, donde, forzar)
-						end)
-						if not okT then
-							log("⚠️ Error describiendo tool '" .. inst.Name .. "': " .. tostring(errT), forzar)
-						end
-					elseif donde == "Backpack" then
-						log("🎒 En Backpack (no tool): " .. inst.ClassName .. " '" .. inst.Name .. "'", forzar)
-					end
+		local hijos = folder:GetChildren()
+		anota(string.format("Contenedor %s (%s): %d hijos", locationName, folder:GetFullName(), #hijos))
+		for _, item in ipairs(hijos) do
+			if item:IsA("Tool") then
+				totalTools = totalTools + 1
+				local okT, errT = pcall(function()
+					vigilarTool(item)
+					describirTool(item, locationName, forzar, report)
+				end)
+				if not okT then
+					anota(string.format("⚠️ Error describiendo tool [%s]: %s", item.Name, tostring(errT)))
 				end
+			elseif locationName == "Backpack" then
+				anota(string.format("🎒 En Backpack (no tool): %s '%s'", item.ClassName, item.Name))
 			end
 		end
-		log("Total tools encontradas: " .. totalTools, forzar)
-	end)
-	if not okFoto then
-		log("⚠️ ERROR en FOTO INVENTARIO: " .. tostring(errFoto), true)
 	end
-	log("===== FIN FOTO =====", forzar)
+	inspectFolder(char, "Mano / Personaje")
+	inspectFolder(bpFoto, "Backpack")
+	inspectFolder(lp:FindFirstChild("StarterGear"), "StarterGear")
+	anota(string.format("Total tools encontradas: %d", totalTools))
+	anota("===== FIN FOTO =====")
+	for _, linea in ipairs(report) do log(linea, forzar) end
+	fotoEnCurso = false
 end
 
 boton("🧰 FOTO INVENTARIO", 0, -42, Color3.fromRGB(60, 90, 160), function()
-	fotoInventario(true)
+	task.spawn(fotoInventario, true)
 end)
 
 boton("🧹 LIMPIAR", 0.5, -42, Color3.fromRGB(90, 90, 110), function()
