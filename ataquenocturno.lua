@@ -1,8 +1,8 @@
--- DEFENSA NOCTURNA (antes saltar.lua / ZOMBIE HUB MASTER V17.1)
--- La obra maestra de lincoln: defensa nocturna en auto con zigzag.
+-- DEFENSA NOCTURNA (antes saltar.lua / ZOMBIE HUB MASTER V17.2)
+-- Auto-reparación siempre activa + Widget naranja de desatasco manual.
 
 -- ==============================================================================
--- ZOMBIE HUB MASTER V17.1: AUTO-UNSTUCK + CICLO DÍA/NOCHE + ASALTANTES + BLOATER ZIGZAG
+-- ZOMBIE HUB MASTER V17.2: AUTO-REPAIR + BOTÓN PÁNICO + AUTO-UNSTUCK + BLOATER ZIGZAG
 -- ==============================================================================
 
 local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
@@ -88,6 +88,10 @@ local Config = {
     EatScanRadius = 24,
     EatCooldown = 0.9,
 
+    -- AUTO-REPARACIÓN SIEMPRE ACTIVA AL SUBIR A CUALQUIER AUTO
+    AutoRepairEnabled = true,
+    RepairInterval = 0.55,
+
     -- WATCHDOG DESATASCAMIENTO AUTOMÁTICO
     WatchdogEnabled = true,
     StuckTimeout = 3.5,
@@ -101,6 +105,12 @@ local WatchdogState = {
     Status = "Iniciando...",
     TotalUnstucks = 0,
     IgnoredBrokenWheels = 0
+}
+
+local RepairState = {
+    IsRepairing = false,
+    NotifiedMissingHammer = false,
+    Status = "Fuera del auto"
 }
 
 local CycleState = {
@@ -120,6 +130,7 @@ local BloaterDangerMemory = {}
 local CachedHordeClusterOffset = 0
 local LastDrivenVehicle = nil
 local IsInContingency = false
+local PanicUnstuckRunning = false
 
 local DefenseState = {
     IsRetreating = false,
@@ -268,6 +279,86 @@ local function getTruckHealth(truck)
     local ratio = (foundMax > 0) and (foundHP / foundMax) or 1.0
     return foundHP, foundMax, ratio, src
 end
+
+-- ==============================================================================
+-- 1.5 AUTO-REPARACIÓN SIEMPRE ACTIVA AL SUBIR A CUALQUIER AUTO
+-- ==============================================================================
+
+local function findRepairHammer()
+    local char = lp.Character
+    local bp = lp:FindFirstChild("Backpack")
+    for _, cont in ipairs({char, bp}) do
+        if cont then
+            for _, item in ipairs(cont:GetChildren()) do
+                if item:IsA("Tool") and (item.Name == "Repair Hammer" or item:GetAttribute("ToolType") == "RepairHammer") then
+                    return item
+                end
+            end
+        end
+    end
+    return nil
+end
+
+task.spawn(function()
+    while true do
+        task.wait(Config.RepairInterval)
+        if not Config.AutoRepairEnabled then
+            RepairState.IsRepairing = false
+            RepairState.Status = "🔴 OFF"
+            continue
+        end
+
+        local car, seat = getCurrentVehicle()
+        if car and seat then
+            local char, _, hum = getCharacterParts()
+            local hammer = findRepairHammer()
+
+            if not hammer then
+                RepairState.IsRepairing = false
+                RepairState.Status = "⚠️ Sin martillo (Repair Hammer)"
+                if not RepairState.NotifiedMissingHammer then
+                    RepairState.NotifiedMissingHammer = true
+                    Fluent:Notify({
+                        Title = "⚠️ FALTA MARTILLO",
+                        Content = "No tienes Repair Hammer. Compra uno para activar la auto-reparación del auto.",
+                        Duration = 4
+                    })
+                end
+            else
+                RepairState.NotifiedMissingHammer = false
+                RepairState.IsRepairing = true
+                RepairState.Status = "🔧 Reparando auto..."
+
+                if char and hum and hum.Health > 0 then
+                    if hammer.Parent ~= char then
+                        pcall(function() hum:EquipTool(hammer) end)
+                    end
+                    local repairRemote = hammer:FindFirstChild("Repair", true)
+                    if repairRemote and repairRemote:IsA("RemoteEvent") then
+                        pcall(function() repairRemote:FireServer(car) end)
+                    end
+                end
+
+                if car:GetAttribute("Dead") == true then
+                    for _, p in ipairs(car:GetDescendants()) do
+                        if p:IsA("ProximityPrompt") and fireproximityprompt then
+                            pcall(function()
+                                local oldHold = p.HoldDuration
+                                p.HoldDuration = 0
+                                fireproximityprompt(p, 0)
+                                p.HoldDuration = oldHold
+                            end)
+                        end
+                    end
+                end
+            end
+        else
+            RepairState.IsRepairing = false
+            RepairState.NotifiedMissingHammer = false
+            RepairState.Status = "Fuera del auto"
+        end
+    end
+end)
 
 -- ==============================================================================
 -- 2. DESATASCAMIENTO AUTOMÁTICO (LLANTAS + TRIPLE PIVOT)
@@ -782,7 +873,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 7. RESCATE CON SALTO CONTROLADO (2 SALTOS CADA 2.5 SEGUNDOS)
+-- 7. RESCATE CON SALTO CONTROLADO
 -- ==============================================================================
 
 local function applyBrake(duration)
@@ -848,9 +939,6 @@ local function executeGroundRescue(onBoardCallback)
     LastDrivenVehicle = carModel
 
     local runTimeout = tick() + 9.0
-
-    -- CADENCIA CONTROLADA: 2 saltos cada 2.5 segundos
-    local jumpWindowStart = tick()
     local jumpsInWindow = 0
     local lastJumpTick = 0
 
@@ -905,12 +993,9 @@ local function executeGroundRescue(onBoardCallback)
         root.AssemblyLinearVelocity = Vector3.new(runDir.X * Config.SprintSpeed, root.AssemblyLinearVelocity.Y, runDir.Z * Config.SprintSpeed)
         hum:MoveTo(root.Position + runDir * 10)
 
-        -- Control de saltos
         if Config.BunnyHop then
             local now = tick()
-
             if jumpsInWindow >= 3 then
-                -- Espera exactamente 1.0 segundo después de terminar los 3 saltos
                 if (now - lastJumpTick) >= 1.0 then
                     jumpsInWindow = 0
                 end
@@ -1022,7 +1107,6 @@ task.spawn(function()
                 end
             end
 
-            -- Limpieza de zonas expiradas
             for k, data in pairs(BloaterDangerMemory) do
                 if now > data.ExpiresAt then
                     BloaterDangerMemory[k] = nil
@@ -1039,8 +1123,8 @@ end)
 -- ==============================================================================
 
 local Window = Fluent:CreateWindow({
-    Title = "ZOMBIE HUB | MASTER V17.1",
-    SubTitle = "Sobrevive al Apocalipsis",
+    Title = "ZOMBIE HUB | MASTER V17.2",
+    SubTitle = "Auto-Repair + Botón Pánico + Sobrevive al Apocalipsis",
     TabWidth = 160,
     Size = UDim2.fromOffset(600, 520),
     Acrylic = false,
@@ -1118,6 +1202,18 @@ Tabs.Combat:AddToggle("AutoRouteToggle", {
 })
 
 -- PESTAÑA DEFENSA
+Tabs.Defense:AddSection("Auto-Reparación con Martillo (Siempre Activa)")
+
+Tabs.Defense:AddToggle("AutoRepairToggle", {
+    Title = "🔧 Auto-Reparar Cualquier Auto al Subir",
+    Description = "Funciona aunque el ataque/auto-piloto esté apagado",
+    Default = true,
+    Callback = function(v)
+        Config.AutoRepairEnabled = v
+        RepairState.NotifiedMissingHammer = false
+    end
+})
+
 Tabs.Defense:AddSection("Evasión de Bloaters (Anti-Explosión)")
 
 Tabs.Defense:AddToggle("EvadeBloatersToggle", {
@@ -1291,15 +1387,18 @@ local HordeStatusParagraph = Tabs.Horde:AddParagraph({
 })
 
 -- ==============================================================================
--- 10. WIDGETS FLOTANTES Y BOTÓN CON ESTADO PAUSED AMARILLO
+-- 10. WIDGETS FLOTANTES (MENÚ + AUTO-PILOTO + BOTÓN NARANJA DE DESATASCO)
 -- ==============================================================================
+
+local oldFloat = (gethui and gethui() or lp:WaitForChild("PlayerGui")):FindFirstChild("ZombieHubMasterFloat")
+if oldFloat then oldFloat:Destroy() end
 
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "ZombieHubMasterFloat"
 ScreenGui.ResetOnSpawn = false
 if gethui then ScreenGui.Parent = gethui() else ScreenGui.Parent = lp:WaitForChild("PlayerGui") end
 
--- Botón Menú Fluent
+-- Botón 1: Menú Fluent
 local FloatBtn = Instance.new("ImageButton")
 FloatBtn.Size = UDim2.new(0, 48, 0, 48)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.72, 0)
@@ -1319,7 +1418,7 @@ FloatBtn.MouseButton1Click:Connect(function()
     Window.Root.Visible = isWindowOpen
 end)
 
--- Botón Auto-Piloto Flotante
+-- Botón 2: Auto-Piloto Flotante
 local AutoPilotBtn = Instance.new("TextButton")
 AutoPilotBtn.Size = UDim2.new(0, 48, 0, 48)
 AutoPilotBtn.Position = UDim2.new(0.04, 0, 0.64, 0)
@@ -1335,6 +1434,56 @@ AutoPilotBtn.Parent = ScreenGui
 local AutoPilotCorner = Instance.new("UICorner")
 AutoPilotCorner.CornerRadius = UDim.new(1, 0)
 AutoPilotCorner.Parent = AutoPilotBtn
+
+-- Botón 3 (NUEVO): Desatascador de Emergencia (Naranja, 3 segundos y se apaga solo)
+local PanicUnstuckBtn = Instance.new("TextButton")
+PanicUnstuckBtn.Size = UDim2.new(0, 48, 0, 48)
+PanicUnstuckBtn.Position = UDim2.new(0.04, 0, 0.56, 0)
+PanicUnstuckBtn.BackgroundColor3 = Color3.fromRGB(235, 115, 20)
+PanicUnstuckBtn.Text = "🆘\nFIX"
+PanicUnstuckBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+PanicUnstuckBtn.TextSize = 10
+PanicUnstuckBtn.Font = Enum.Font.GothamBold
+PanicUnstuckBtn.Active = true
+PanicUnstuckBtn.Draggable = true
+PanicUnstuckBtn.Parent = ScreenGui
+
+local PanicCorner = Instance.new("UICorner")
+PanicCorner.CornerRadius = UDim.new(1, 0)
+PanicCorner.Parent = PanicUnstuckBtn
+
+PanicUnstuckBtn.MouseButton1Click:Connect(function()
+    if PanicUnstuckRunning then return end
+    local car, seat = getCurrentVehicle()
+    if not car or not seat then
+        Fluent:Notify({
+            Title = "🆘 DESATASCO",
+            Content = "No estás dentro de ningún vehículo.",
+            Duration = 2
+        })
+        return
+    end
+
+    PanicUnstuckRunning = true
+    PanicUnstuckBtn.BackgroundColor3 = Color3.fromRGB(255, 165, 35)
+
+    task.spawn(function()
+        local endT = tick() + 3.0
+        while tick() < endT do
+            local rem = math.max(1, math.ceil(endT - tick()))
+            PanicUnstuckBtn.Text = string.format("⏳\n%ds", rem)
+            local c, s = getCurrentVehicle()
+            if c and s then
+                executeTriplePivot(c, s)
+            end
+            task.wait(0.8)
+        end
+
+        PanicUnstuckBtn.BackgroundColor3 = Color3.fromRGB(235, 115, 20)
+        PanicUnstuckBtn.Text = "🆘\nFIX"
+        PanicUnstuckRunning = false
+    end)
+end)
 
 local function updateButtonDisplay()
     if not Config.UserWantsAutoPilot then
@@ -1467,10 +1616,11 @@ task.spawn(function()
         ))
 
         DefenseStatusParagraph:SetDesc(string.format(
-            "Vida Vehículo: %.0f / %.0f (%.0f%%) [%s]\nRetirada Automática: %s\nModo Actual: %s",
+            "Vida Vehículo: %.0f / %.0f (%.0f%%) [%s]\nAuto-Reparación: %s\nRetirada: %s | Modo: %s",
             DefenseState.CurrentHP, DefenseState.MaxHP, DefenseState.HPRatio * 100, DefenseState.Source,
-            Config.RetreatEnabled and "🟢 ACTIVA" or "🔴 OFF",
-            DefenseState.IsRetreating and "🛡️ Retirada (-30 studs)" or (TransitState.Active and "🚗 Enrutando Pistas" or "⚔️ " .. Config.AttackMode)
+            RepairState.Status,
+            Config.RetreatEnabled and "🟢 ON" or "🔴 OFF",
+            DefenseState.IsRetreating and "🛡️ Retirada (-30)" or (TransitState.Active and "🚗 Enrutando" or "⚔️ " .. Config.AttackMode)
         ))
 
         HordeStatusParagraph:SetDesc(string.format(
@@ -1621,7 +1771,6 @@ RunService.Heartbeat:Connect(function()
             destination = targetPos + (roadLen * tDist) + (roadWid * (math.sin(tick() * 7.5) * d))
         end
 
-        -- EVASIÓN DE BLOATERS CALIBRADA (Con opción de Zigzag Random y sin atascos)
         if Config.EvadeBloaters and next(BloaterDangerMemory) ~= nil then
             for _, danger in pairs(BloaterDangerMemory) do
                 local bPos = danger.Position
@@ -1631,13 +1780,11 @@ RunService.Heartbeat:Connect(function()
                     local aDir = (distToDanger > 0.1) and offset.Unit or Vector3.new(0, 0, 1)
 
                     if Config.BloaterRandomZigZag then
-                        -- Vector perpendicular con oscilación dinámica para esquivar a los lados sin trabar el avance
                         local perp = Vector3.new(-aDir.Z, 0, aDir.X)
                         local randomWeave = math.sin(tick() * 9.0) + (math.cos(tick() * 14.5) * 0.6)
                         local lateralOffset = perp * (randomWeave * (Config.LateralDist * 0.8))
                         destination = destination + Vector3.new(aDir.X, 0, aDir.Z) * 15.0 + lateralOffset
                     else
-                        -- Evasión directa estándar
                         destination = destination + Vector3.new(aDir.X, 0, aDir.Z) * 20.0
                     end
                 end
@@ -1655,8 +1802,8 @@ RunService.Heartbeat:Connect(function()
 end)
 
 Fluent:Notify({
-    Title = "ZOMBIE HUB MASTER V17.1",
-    Content = "Bloaters calibrados a 20 studs con ZigZag Random y pausa diurna sin freno.",
+    Title = "ZOMBIE HUB MASTER V17.2",
+    Content = "Auto-reparación siempre activa + botón naranja de desatasco (3s) listos.",
     Duration = 4
 })
 
