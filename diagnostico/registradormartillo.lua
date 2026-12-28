@@ -1,11 +1,9 @@
--- REGISTRADOR MARTILLO V4 FOTO COMO AUDITOR
--- Espia como se usa el Repair Hammer a mano: inventario/tools y atributos,
--- equipar/desequipar, activaciones, remotos FireServer/InvokeServer,
--- prompts de reparacion cercanos, asiento/coche y acciones del muneco.
+-- REGISTRADOR MARTILLO V5 SOLO MARTILLO
+-- SOLO mano/inventario, lo que repara y alrededor cercano (25-30 studs).
+-- Sin vida del muneco ni ruido: nada de salud, clics, teclas ni estados.
 -- Objetivo: saber si se puede reparar el coche desde adentro / automatico.
 -- Solo registra, no mueve ni activa nada. PAUSA/REANUDAR + COPIAR DATOS.
 local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
 local pg = lp:WaitForChild("PlayerGui")
 local bp = lp:WaitForChild("Backpack")
@@ -44,7 +42,7 @@ titulo.BackgroundColor3 = Color3.fromRGB(180, 110, 30)
 titulo.TextColor3 = Color3.new(1, 1, 1)
 titulo.Font = Enum.Font.GothamBold
 titulo.TextSize = 15
-titulo.Text = "🔨 REGISTRADOR MARTILLO V4 - foto como AuditorNuclear"
+titulo.Text = "🔨 REGISTRADOR MARTILLO V5 - solo mano/inventario/reparacion"
 titulo.Parent = frame
 
 local caja = Instance.new("TextBox")
@@ -62,7 +60,7 @@ caja.TextEditable = true -- seleccionable para copiar manual (Ctrl+A, Ctrl+C)
 caja.Text = ""
 caja.Parent = frame
 
-local animacionesFiltradas = 0
+local ultimaAnimRepar = 0
 local function log(msg, forzar)
 	if not getgenv().RegistradorMartilloActivo then return end
 	if pausado and not forzar then
@@ -224,6 +222,31 @@ local function describirTool(tool, donde, forzar, report)
 	return report
 end
 
+
+local function fotoAlrededor()
+	local r = raiz()
+	if not r then return end
+	local ok, partes = pcall(function() return workspace:GetPartBoundsInRadius(r.Position, 25) end)
+	if not ok or not partes then return end
+	local vistos, lista = {}, {}
+	for _, parte in ipairs(partes) do
+		local modelo = parte:FindFirstAncestorOfClass("Model")
+		local obj = modelo or parte
+		if obj ~= lp.Character and not vistos[obj] then
+			vistos[obj] = true
+			local d = (parte.Position - r.Position).Magnitude
+			table.insert(lista, { obj = obj, dist = d })
+		end
+	end
+	table.sort(lista, function(a, b) return a.dist < b.dist end)
+	log("📍 Alrededor cercano (25 studs) al usar el martillo:")
+	for i, e in ipairs(lista) do
+		if i > 8 then break end
+		log(string.format("   - %s '%s' dist=%.0f ruta=%s attrs=%s", e.obj.ClassName, e.obj.Name,
+			e.dist, e.obj:GetFullName(), atributos(e.obj)))
+	end
+end
+
 local function vigilarTool(tool)
 	if toolsVigiladas[tool] then return end
 	toolsVigiladas[tool] = true
@@ -236,15 +259,17 @@ local function vigilarTool(tool)
 	tool.Activated:Connect(function()
 		local r = raiz()
 		log("⚡ ACTIVADO '" .. tool.Name .. "' pos=" .. (r and posTexto(r) or "?"))
+		if esMartillo(tool) then task.spawn(fotoAlrededor) end
 	end)
 	tool.Deactivated:Connect(function()
 		log("💤 DESACTIVADO '" .. tool.Name .. "'")
 	end)
 	tool.AttributeChanged:Connect(function(nombre)
+		if not esMartillo(tool) then return end
 		log("🏷️ Atributo '" .. nombre .. "' de '" .. tool.Name .. "' = " .. tostring(tool:GetAttribute(nombre)))
 	end)
 	for _, d in ipairs(tool:GetDescendants()) do
-		if d:IsA("ValueBase") then
+		if d:IsA("ValueBase") and esMartillo(tool) then
 			d.Changed:Connect(function(v)
 				log("🔢 Valor '" .. d.Name .. "' (" .. d.ClassName .. ") en '" .. tool.Name .. "' = " .. tostring(v))
 			end)
@@ -256,6 +281,7 @@ local fotoEnCurso = false
 local function fotoInventario(forzar)
 	if fotoEnCurso then return end
 	fotoEnCurso = true
+	log("🧰 FOTO INVENTARIO: mano + mochila...", forzar)
 	-- como scanWeaponsAndRemotes de AuditorNuclear: report local y un solo volcado
 	local report = {}
 	local function anota(txt) table.insert(report, tostring(txt)) end
@@ -264,8 +290,6 @@ local function fotoInventario(forzar)
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local bpFoto = lp:FindFirstChild("Backpack")
 	anota(string.format("Personaje: %s pos=%s", tostring(char and char.Name), raiz() and posTexto(raiz()) or "?"))
-	anota(string.format("  Vida Actual: %.1f / %.1f", hum and hum.Health or 0, hum and hum.MaxHealth or 100))
-	anota(string.format("  SeatPart: %s", tostring(hum and hum.SeatPart and hum.SeatPart:GetFullName())))
 	local totalTools = 0
 	local function inspectFolder(folder, locationName)
 		if not folder then
@@ -291,11 +315,16 @@ local function fotoInventario(forzar)
 	end
 	inspectFolder(char, "Mano / Personaje")
 	inspectFolder(bpFoto, "Backpack")
-	inspectFolder(lp:FindFirstChild("StarterGear"), "StarterGear")
 	anota(string.format("Total tools encontradas: %d", totalTools))
 	anota("===== FIN FOTO =====")
 	for _, linea in ipairs(report) do log(linea, forzar) end
 	fotoEnCurso = false
+end
+local fotoInventarioReal = fotoInventario
+fotoInventario = function(forzar)
+	local okF, errF = pcall(fotoInventarioReal, forzar)
+	fotoEnCurso = false
+	if not okF then log("⚠️ ERROR FOTO INVENTARIO: " .. tostring(errF), true) end
 end
 
 boton("🧰 FOTO INVENTARIO", 0, -42, Color3.fromRGB(60, 90, 160), function()
@@ -324,12 +353,6 @@ local function vigilarPersonaje(ch)
 	log("🧍 Personaje listo: " .. ch.Name .. " pos=" .. posTexto(ch))
 	local hum = ch:WaitForChild("Humanoid", 5)
 	if not hum then return end
-	hum.StateChanged:Connect(function(viejo, nuevo)
-		local n = tostring(nuevo)
-		if n:find("Seated") or n:find("Dead") or n:find("Physics") or n:find("Ragdoll") then
-			log("🚶 Estado muneco: " .. tostring(viejo) .. " -> " .. n)
-		end
-	end)
 	hum.Seated:Connect(function(sentado, asiento)
 		log("💺 Seated=" .. tostring(sentado) .. " asiento=" .. tostring(asiento and asiento:GetFullName()))
 		if sentado and asiento then
@@ -344,15 +367,6 @@ local function vigilarPersonaje(ch)
 	hum:GetPropertyChangedSignal("SeatPart"):Connect(function()
 		log("💺 SeatPart ahora: " .. tostring(hum.SeatPart and hum.SeatPart:GetFullName()))
 	end)
-	-- saltos no se registran: ruido, no aporta a la reparacion
-	local ultimaVida = hum.Health
-	hum.HealthChanged:Connect(function(vida)
-		if math.abs(vida - ultimaVida) >= 1 then
-			ultimaVida = vida
-			log("❤️ Vida muneco: " .. math.floor(vida) .. "/" .. math.floor(hum.MaxHealth))
-		end
-	end)
-	hum.Died:Connect(function() log("💀 Muneco murio") end)
 	local animator = hum:FindFirstChildOfClass("Animator")
 	if animator then
 		animator.AnimationPlayed:Connect(function(track)
@@ -360,11 +374,10 @@ local function vigilarPersonaje(ch)
 			local nombre = tostring(anim and anim.Name)
 			local bajo = nombre:lower()
 			-- solo animaciones utiles; caminar/idle/disparar se filtran (ruido)
-			if bajo:find("repair") or bajo:find("hammer") or bajo:find("martillo") or bajo:find("repar") then
-				log("🎬 Animacion util: '" .. nombre .. "' id="
-					.. tostring(anim and anim.AnimationId) .. " velocidad=" .. tostring(track.Speed))
-			else
-				animacionesFiltradas = animacionesFiltradas + 1
+			if (bajo:find("repair") or bajo:find("hammer") or bajo:find("martillo") or bajo:find("repar"))
+				and os.clock() - ultimaAnimRepar >= 3 then
+				ultimaAnimRepar = os.clock()
+				log("🎬 Animacion de reparacion: '" .. nombre .. "' id=" .. tostring(anim and anim.AnimationId))
 			end
 		end)
 	end
@@ -377,36 +390,12 @@ local function vigilarPersonaje(ch)
 	ch.ChildRemoved:Connect(function(inst)
 		if inst:IsA("Tool") then log("🖐️ Tool sale del personaje: '" .. inst.Name .. "'") end
 	end)
-	ch.AttributeChanged:Connect(function(nombre)
-		log("🏷️ Atributo personaje '" .. nombre .. "' = " .. tostring(ch:GetAttribute(nombre)))
-	end)
 end
 
 if lp.Character then task.spawn(vigilarPersonaje, lp.Character) end
 lp.CharacterAdded:Connect(function(ch)
 	task.spawn(vigilarPersonaje, ch)
 	task.delay(1, function() fotoInventario(false) end)
-end)
-
--- entradas: clics y teclas de accion (sin inundar con WASD)
-UserInputService.InputBegan:Connect(function(input, procesado)
-	if procesado then return end
-	local tipo = input.UserInputType
-	if tipo == Enum.UserInputType.MouseButton1 or tipo == Enum.UserInputType.MouseButton2 then
-		local mano = "ninguna"
-		local ch = lp.Character
-		if ch then
-			local t = ch:FindFirstChildOfClass("Tool")
-			if t then mano = t.Name end
-		end
-		log("🖱️ Clic " .. tostring(tipo) .. " con tool en mano: '" .. mano .. "'")
-	elseif tipo == Enum.UserInputType.Keyboard then
-		local tecla = input.KeyCode
-		if tecla == Enum.KeyCode.E or tecla == Enum.KeyCode.F or tecla == Enum.KeyCode.R
-			or tecla.Name:match("^%d$") or tecla.Name:match("^Keypad%d$") then
-			log("⌨️ Tecla " .. tecla.Name)
-		end
-	end
 end)
 
 -- ===== prompts cercanos (reparacion y demas) =====
@@ -438,13 +427,15 @@ task.spawn(function()
 		local r = raiz()
 		if r and not pausado then
 			local ok, partes = pcall(function()
-				return workspace:GetPartBoundsInRadius(r.Position, 60)
+				return workspace:GetPartBoundsInRadius(r.Position, 30)
 			end)
 			if ok and partes then
 				local ahora = {}
 				for _, parte in ipairs(partes) do
 					for _, prompt in ipairs(parte:GetChildren()) do
-						if prompt:IsA("ProximityPrompt") then
+						local txtPrompt = (prompt.ActionText .. " " .. prompt.ObjectText):lower()
+						if prompt:IsA("ProximityPrompt") and (txtPrompt:find("repair") or txtPrompt:find("repar")
+							or txtPrompt:find("fix") or txtPrompt:find("unlock")) then
 							ahora[prompt] = true
 							conectarPrompt(prompt)
 							local dist = (parte.Position - r.Position).Magnitude
@@ -461,13 +452,7 @@ task.spawn(function()
 						end
 					end
 				end
-				for prompt in pairs(promptsVistos) do
-					if not ahora[prompt] then
-						log("🔘 Prompt ya no esta cerca: '" .. prompt.ActionText
-							.. "' / '" .. prompt.ObjectText .. "'")
-						promptsVistos[prompt] = nil
-					end
-				end
+				for prompt in pairs(promptsVistos) do if not ahora[prompt] then promptsVistos[prompt] = nil end end
 			end
 		end
 		task.wait(2)
@@ -487,7 +472,9 @@ task.spawn(function()
 				local partes = { "coche='" .. modelo.Name .. "'", "attrs: " .. atributos(modelo) }
 				local n = 0
 				for _, d in ipairs(modelo:GetDescendants()) do
-					if d:IsA("ValueBase") and n < 25 then
+					local nd = d.Name:lower()
+					if d:IsA("ValueBase") and n < 25 and (nd:find("health") or nd:find("hp") or nd:find("fuel")
+						or nd:find("gas") or nd:find("repair") or nd:find("durab") or nd:find("condition") or nd:find("vida")) then
 						n = n + 1
 						table.insert(partes, d.Name .. "=" .. tostring(d.Value))
 					end
@@ -556,6 +543,12 @@ local function alNamecall(self, ...)
 		and (metodo == "FireServer" or metodo == "InvokeServer")
 		and typeof(self) == "Instance"
 		and (self:IsA("RemoteEvent") or self:IsA("RemoteFunction")) then
+		local chR = lp.Character
+		local enMano = chR and chR:FindFirstChildOfClass("Tool")
+		local rutaR = self:GetFullName():lower()
+		if not ((enMano and esMartillo(enMano)) or rutaR:find("repair") or rutaR:find("hammer") or rutaR:find("repar")) then
+			return namecallOriginal(self, ...)
+		end
 		local ok, resumen = pcall(resumirArgs, ...)
 		task.spawn(log, "📡 " .. metodo .. " " .. self.ClassName .. " '" .. self.Name
 			.. "' ruta=" .. self:GetFullName()
@@ -578,7 +571,7 @@ if metodoHook == "namecall" then
 	setreadonly(mt, true)
 end
 
-log("Hook de remotos activo (" .. metodoHook .. "). Solo registro util, no toco nada.", true)
+log("Hook de remotos activo (" .. metodoHook .. "). Solo mano/inventario, reparacion y alrededor cercano.", true)
 fotoInventario(true)
 log("Listo: equipa el martillo y repara el coche A MANO como siempre (tambien prueba sentado si puedes).", true)
 log("Usa PAUSAR cuando no quieras registrar, y al final COPIAR DATOS y pasamelo.", true)
