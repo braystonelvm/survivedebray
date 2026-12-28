@@ -1,5 +1,7 @@
 -- ==============================================================================
 -- SCRAP HIGHWAY CRUSHER V5.1: ZHUB ENGINE (ALCANCE CERCANO 8-12 STUDS -> BASE)
+-- V7 FASES: primera pestana on/off+fases+estado vivo, Scrap Pile solo en pista,
+-- parche anti-lag de nodos, anti-atasco pista 20s/20 studs. Sin quitar funciones.
 -- ==============================================================================
 
 local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
@@ -73,6 +75,22 @@ local RoadTransit = {
     Index = 1,
     CurrentDirection = Vector3.new(0, 0, 1)
 }
+
+-- V7: estado de la primera pestana (master + fases). Solo agrega, no quita nada.
+local V7 = {
+    Master = true,
+    Fases = { Comer = true, Gasolina = true, Militar = true, Pistas = true },
+    EnMilitar = false,          -- en militar NO se desvia a Scrap Pile (prohibido)
+    EstadoTexto = "esperando...",
+    OnMaster = nil,             -- lo registra la rutina cuando ya existe
+    Log = nil,                  -- logR, registrado mas abajo
+    -- anti-atasco pista: ancla + historial de puntos previos
+    AnclaPos = nil, AnclaTick = 0, Historial = {}, UltimoHistorial = 0,
+    RetroHasta = 0, RetroDestino = nil, CambiosRuta = 0,
+    -- Scrap Pile en pista (cache barato, se refresca cada 3s)
+    Piles = {}, PilesTick = 0, PileObjetivo = nil, PilesIgnorados = {},
+}
+local function v7log(m) if V7.Log then V7.Log(m) else print("[SpiderV7] " .. tostring(m)) end end
 
 local AutoEatState = {
     IsEating = false,
@@ -522,10 +540,20 @@ local function getRoadInfoAtPosition(pos, respectMaxRadius)
     local closestSurfacePoint = pos
 
     for _, node in ipairs(RoadNodes) do
-        local distBase = (Vector3.new(node.Pos.X, 0, node.Pos.Z) - Vector3.new(BaseCenter.X, 0, BaseCenter.Z)).Magnitude
+        -- Anti-lag: distancia a base cacheada en el nodo, sin crear Vector3 por nodo
+        local distBase = node.DistBase
+        if not distBase then
+            local bx, bz = node.Pos.X - BaseCenter.X, node.Pos.Z - BaseCenter.Z
+            distBase = math.sqrt(bx * bx + bz * bz)
+            node.DistBase = distBase
+        end
         if not respectMaxRadius or distBase <= Config.MaxMapRadius then
             local dx = math.abs(pos.X - node.Pos.X)
             local dz = math.abs(pos.Z - node.Pos.Z)
+            -- Anti-lag: si ya esta mas lejos que el mejor, no calcular raiz
+            if dx - math.max((node.Size.X * 0.48), 13) >= minEdgeDist or dz - math.max((node.Size.Z * 0.48), 13) >= minEdgeDist then
+                -- no puede mejorar el minimo actual
+            else
             local halfX = math.max((node.Size.X * 0.48), 13)
             local halfZ = math.max((node.Size.Z * 0.48), 13)
             local overX = math.max(0, dx - halfX)
@@ -538,6 +566,7 @@ local function getRoadInfoAtPosition(pos, respectMaxRadius)
                 local clampedX = math.clamp(pos.X - node.Pos.X, -halfX + 4, halfX - 4)
                 local clampedZ = math.clamp(pos.Z - node.Pos.Z, -halfZ + 4, halfZ - 4)
                 closestSurfacePoint = Vector3.new(node.Pos.X + clampedX, node.Pos.Y, node.Pos.Z + clampedZ)
+                end
             end
         end
     end
@@ -609,13 +638,66 @@ local function buildForwardRoadChain(startPos, currentDir, returnToBase)
 end
 
 RunService.Heartbeat:Connect(function()
-    if not Config.AutoFarmRoads then return end
+    if not Config.AutoFarmRoads or not V7.Master then return end
 
     local _, root, hum = getCharacterParts()
     if not root or not hum or hum.Health <= 0 then return end
     if not hum.SeatPart or not hum.SeatPart:IsA("VehicleSeat") then return end
 
     local myPos = root.Position
+
+    -- V7 ANTI-ATASCO PISTA: si en 20s no avanzo neto mas de 20 studs
+    -- (incluye ir y venir en el mismo sitio de 20-30 studs), retrocedo por
+    -- los puntos previos y cambio de ruta. Nunca quedarse en un sitio.
+    -- Historial de 20s: si todo ese tiempo cabe en una caja de ~36x36 studs,
+    -- no hubo avance neto (atascado o yendo y viniendo en el mismo sitio).
+    if tick() - V7.UltimoHistorial >= 1 then
+        V7.UltimoHistorial = tick()
+        table.insert(V7.Historial, { Pos = myPos, T = tick() })
+        while #V7.Historial > 0 and tick() - V7.Historial[1].T > 21 do table.remove(V7.Historial, 1) end
+    end
+    local atascadoPista = false
+    if #V7.Historial >= 19 and tick() - V7.Historial[1].T >= 19 and tick() >= V7.RetroHasta then
+        local minX, maxX, minZ, maxZ = math.huge, -math.huge, math.huge, -math.huge
+        for _, h in ipairs(V7.Historial) do
+            minX = math.min(minX, h.Pos.X) maxX = math.max(maxX, h.Pos.X)
+            minZ = math.min(minZ, h.Pos.Z) maxZ = math.max(maxZ, h.Pos.Z)
+        end
+        atascadoPista = (maxX - minX <= 36) and (maxZ - minZ <= 36)
+    end
+    if atascadoPista then
+        V7.CambiosRuta = V7.CambiosRuta + 1
+        -- punto previo mas lejano del historial (retroceder por donde vine)
+        local destinoRetro = (V7.Historial[1] and V7.Historial[1].Pos) or (myPos - RoadTransit.CurrentDirection * 50)
+        for _, h in ipairs(V7.Historial) do
+            if (Vector3.new(h.Pos.X - myPos.X, 0, h.Pos.Z - myPos.Z)).Magnitude >= 35 then destinoRetro = h.Pos break end
+        end
+        V7.RetroDestino = destinoRetro
+        V7.RetroHasta = tick() + 4
+        V7.EstadoTexto = "atascado en pista: retrocediendo y cambiando ruta"
+        v7log("🛠️ Anti-atasco pista: 20s sin avanzar neto 20 studs. Retrocedo a " .. tostring(destinoRetro) .. " y cambio ruta (#" .. V7.CambiosRuta .. ")")
+        V7.AnclaPos, V7.AnclaTick = myPos, tick()
+        table.clear(V7.Historial)
+    end
+    if tick() < V7.RetroHasta and V7.RetroDestino then
+        local diffR = Vector3.new(V7.RetroDestino.X - myPos.X, 0, V7.RetroDestino.Z - myPos.Z)
+        if diffR.Magnitude <= 6 then
+            V7.RetroHasta = 0
+        else
+            local mDirR = diffR.Unit
+            RoadTransit.CurrentDirection = mDirR
+            root.AssemblyLinearVelocity = Vector3.new(mDirR.X * Config.VehicleSpeed, root.AssemblyLinearVelocity.Y, mDirR.Z * Config.VehicleSpeed)
+            return
+        end
+        -- al terminar de retroceder: ruta nueva hacia otro lado (giro 90 grados)
+        local d = RoadTransit.CurrentDirection
+        RoadTransit.CurrentDirection = Vector3.new(-d.Z, 0, d.X)
+        RoadTransit.Waypoints = buildForwardRoadChain(myPos, RoadTransit.CurrentDirection, FuelState.IsRefueling)
+        RoadTransit.Index = 1
+        V7.AnclaPos, V7.AnclaTick = myPos, tick()
+        v7log("🛠️ Retroceso listo: ruta nueva, nodos=" .. #RoadTransit.Waypoints)
+    end
+
     local currentRoad, edgeDist, closestRoadSurfacePos = getRoadInfoAtPosition(myPos, true)
 
     if not currentRoad or edgeDist > 2.2 then
@@ -634,6 +716,67 @@ RunService.Heartbeat:Connect(function()
 
     IsRecoveringToRoad = false
     currentRoad.LastVisited = tick()
+
+    -- V7 SCRAP PILE SOLO EN PISTA: si hay un Scrap Pile DENTRO de la pista,
+    -- me desvio un poco, paso por encima sin parar y sigo. Fuera de la pista
+    -- no se toca, y en fase militar esta prohibido (ahi mandan las bolitas).
+    if V7.Fases.Pistas and not V7.EnMilitar then
+        if tick() - V7.PilesTick >= 3 then
+            V7.PilesTick = tick()
+            table.clear(V7.Piles)
+            local structures = workspace:FindFirstChild("Structures")
+            if structures then
+                for _, obj in ipairs(structures:GetChildren()) do
+                    if obj.Name == "Scrap Pile" and obj:GetAttribute("Dead") ~= true then
+                        local pp = obj:IsA("Model") and obj:GetPivot().Position or (obj:IsA("BasePart") and obj.Position or nil)
+                        if pp and (Vector3.new(pp.X - myPos.X, 0, pp.Z - myPos.Z)).Magnitude <= 160 then
+                            table.insert(V7.Piles, { Inst = obj, Pos = pp })
+                        end
+                    end
+                end
+            end
+        end
+        local objetivo = V7.PileObjetivo
+        if objetivo and (not objetivo.Inst.Parent or objetivo.Inst:GetAttribute("Dead") == true) then
+            objetivo = nil V7.PileObjetivo = nil
+        end
+        if not objetivo then
+            local mejorDist = 70
+            for _, pile in ipairs(V7.Piles) do
+                local ignorado = V7.PilesIgnorados[pile.Inst]
+                if not ignorado or tick() > ignorado then
+                    local diffP = Vector3.new(pile.Pos.X - myPos.X, 0, pile.Pos.Z - myPos.Z)
+                    local distP = diffP.Magnitude
+                    if distP > 7 and distP < mejorDist and diffP.Unit:Dot(RoadTransit.CurrentDirection) > 0.25 then
+                        local _, pileEdge = getRoadInfoAtPosition(pile.Pos, true)
+                        if pileEdge <= 2.2 then -- dentro de la pista; fuera no
+                            mejorDist = distP
+                            objetivo = pile
+                        end
+                    end
+                end
+            end
+            V7.PileObjetivo = objetivo
+            if objetivo then v7log("⛏️ Scrap Pile en pista a " .. math.floor(mejorDist) .. " studs: desvio leve sin parar") end
+        end
+        if objetivo then
+            local diffP = Vector3.new(objetivo.Pos.X - myPos.X, 0, objetivo.Pos.Z - myPos.Z)
+            if diffP.Magnitude <= 7 then
+                V7.PilesIgnorados[objetivo.Inst] = tick() + 25
+                V7.PileObjetivo = nil
+                RoadTransit.Waypoints = {} -- retomar la cadena de pista
+            else
+                -- pasar por encima y seguir: apunto un poco mas alla del monton
+                local destinoP = objetivo.Pos + diffP.Unit * 10
+                local diffD = Vector3.new(destinoP.X - myPos.X, 0, destinoP.Z - myPos.Z)
+                local mDirP = diffD.Unit
+                RoadTransit.CurrentDirection = mDirP
+                V7.EstadoTexto = "desviandome a Scrap Pile en pista (sin parar)"
+                root.AssemblyLinearVelocity = Vector3.new(mDirP.X * Config.VehicleSpeed, root.AssemblyLinearVelocity.Y, mDirP.Z * Config.VehicleSpeed)
+                return
+            end
+        end
+    end
 
     local wpNode = RoadTransit.Waypoints[RoadTransit.Index]
     if not wpNode or not isStraightLineOnRoad(myPos, wpNode.Pos) then
@@ -665,7 +808,7 @@ end)
 -- ==============================================================================
 
 local Window = Fluent:CreateWindow({
-    Title = "SCRAP CRUSHER V6 RUTINA | ZHUB ENGINE",
+    Title = "SCRAP CRUSHER V7 FASES | ZHUB ENGINE",
     SubTitle = "Teletransporte CFrame Directo (Alcance 8-12m)",
     TabWidth = 155,
     Size = UDim2.fromOffset(610, 520),
@@ -675,11 +818,48 @@ local Window = Fluent:CreateWindow({
 })
 
 local Tabs = {
+    Principal = Window:AddTab({ Title = "Principal", Icon = "home" }),
     Transport = Window:AddTab({ Title = "Teletransporte", Icon = "zap" }),
     RoadFarm  = Window:AddTab({ Title = "Auto-Pistas", Icon = "truck" }),
     AutoEat   = Window:AddTab({ Title = "Auto-Comer", Icon = "utensils" }),
     Fuel      = Window:AddTab({ Title = "Auto-Gasolina", Icon = "fuel" })
 }
+
+-- PRIMERA PESTANA V7: estado vivo arriba + master on/off + fases
+local EstadoVivo = Tabs.Principal:AddParagraph({
+    Title = "📍 ESTADO EN VIVO",
+    Content = "esperando..."
+})
+Tabs.Principal:AddToggle("MasterToggleV7", {
+    Title = "🔥 SPIDER ENCENDIDO / APAGADO",
+    Description = "Apagado detiene rutina y pistas. Encendido reactiva la rutina.",
+    Default = true,
+    Callback = function(v)
+        V7.Master = v
+        if V7.OnMaster then V7.OnMaster(v) end
+    end
+})
+Tabs.Principal:AddSection("Fases de la rutina")
+Tabs.Principal:AddToggle("FaseComerV7", {
+    Title = "🌅 Fase comer (amanecer, zanahorias)",
+    Default = true,
+    Callback = function(v) V7.Fases.Comer = v v7log("Fase comer: " .. tostring(v)) end
+})
+Tabs.Principal:AddToggle("FaseGasolinaV7", {
+    Title = "⛽ Fase gasolina (llenar si bajo / al pasar)",
+    Default = true,
+    Callback = function(v) V7.Fases.Gasolina = v v7log("Fase gasolina: " .. tostring(v)) end
+})
+Tabs.Principal:AddToggle("FaseMilitarV7", {
+    Title = "🎯 Fase militar (ruta de bolitas)",
+    Default = true,
+    Callback = function(v) V7.Fases.Militar = v v7log("Fase militar: " .. tostring(v)) end
+})
+Tabs.Principal:AddToggle("FasePistasV7", {
+    Title = "🚜 Fase campo/pistas (destrozo + Scrap Pile en pista)",
+    Default = true,
+    Callback = function(v) V7.Fases.Pistas = v v7log("Fase pistas: " .. tostring(v)) end
+})
 
 -- PESTAÑA TRANSPORTE
 Tabs.Transport:AddSection("Teletransporte ZHUB (Solo a tu Alcance)")
@@ -1235,9 +1415,10 @@ local function rutinaManana()
     local ok, err = pcall(function()
         local _, root, hum = getCharacterParts()
         if not root or not hum then return end
-        Rutina.Fase = "amanecer: comer"
+        Rutina.Fase = V7.Fases.Comer and "amanecer: comer" or "amanecer: comer (fase apagada, salto)"
         logR("=== RUTINA MANANA: comer zanahorias sureste ===")
         reconocerCoche()
+        if V7.Fases.Comer then
         if hum.SeatPart then hum.Jump = true task.wait(1) end
         local inicio = tick()
         local _, hambre = getPlayerStats()
@@ -1268,13 +1449,16 @@ local function rutinaManana()
         Config.EatScanRadius = radioAntes
         local _, hambre2 = getPlayerStats()
         logR("Comer terminado en " .. math.floor(tick()-inicio) .. "s, hambre " .. hambre2 .. "%")
+        else
+            logR("Fase comer apagada: salto directo a mi coche")
+        end
         Rutina.Fase = "volver a mi coche"
         rescatarYReparar()
         -- Tanque bajo: gasolinera mas cercana antes de la militar
         local car = reconocerCoche()
         local _, _, pct = getTruckFuel(car)
         logR("Tanque: " .. pct .. "%")
-        if pct <= Rutina.TanqueBajoPct and #CachePumps > 0 then
+        if V7.Fases.Gasolina and pct <= Rutina.TanqueBajoPct and #CachePumps > 0 then
             Rutina.Fase = "llenar gasolina antes de militar"
             local _, r2 = getCharacterParts()
             local mejor, menor = nil, math.huge
@@ -1288,7 +1472,8 @@ local function rutinaManana()
             end
         end
         -- Ruta de bolitas y luego pistas
-        if #Bolitas > 0 then
+        if V7.Fases.Militar and #Bolitas > 0 then
+            V7.EnMilitar = true
             Rutina.Fase = "ruta bolitas militar"
             logR("Ruta bolitas: " .. #Bolitas .. " puntos")
             for i, pos in ipairs(Bolitas) do
@@ -1297,15 +1482,17 @@ local function rutinaManana()
                 manejarA(pos, 180, 18)
             end
         else
-            logR("Sin bolitas: directo a pistas (agrega puntos en pestana Rutina)")
+            logR(V7.Fases.Militar and "Sin bolitas: directo a pistas (agrega puntos en pestana Rutina)" or "Fase militar apagada: directo a pistas")
         end
-        if not Rutina.Emergencia and not Rutina.VolviendoBase then
+        V7.EnMilitar = false
+        if V7.Fases.Pistas and not Rutina.Emergencia and not Rutina.VolviendoBase then
             Rutina.Fase = "destrozo por pistas"
             Config.AutoFarmRoads = true
             logR("=== Destrozo por pistas activado ===")
         end
     end)
     if not ok then logR("ERROR rutina manana: " .. tostring(err)) end
+    V7.EnMilitar = false
     Rutina.Ocupada = false
 end
 
@@ -1422,14 +1609,14 @@ end)
 
 -- Bolita HUD + minimizar + emergencia + logger copiar datos
 local GuiRutina = Instance.new("ScreenGui")
-GuiRutina.Name = "SpiderRutinaGuiV6" GuiRutina.ResetOnSpawn = false GuiRutina.Parent = GuiParent
+GuiRutina.Name = "SpiderRutinaGuiV7" GuiRutina.ResetOnSpawn = false GuiRutina.Parent = GuiParent
 local PanelLog = Instance.new("Frame")
 PanelLog.Size = UDim2.new(0, 420, 0, 260) PanelLog.Position = UDim2.new(0.62, 0, 0.08, 0)
 PanelLog.BackgroundColor3 = Color3.fromRGB(18,20,28) PanelLog.Active = true PanelLog.Draggable = true
 PanelLog.Visible = false PanelLog.Parent = GuiRutina
 local TituloLog = Instance.new("TextLabel")
 TituloLog.Size = UDim2.new(1,-70,0,28) TituloLog.BackgroundTransparency = 1
-TituloLog.Text = "🕷️ SPIDER RUTINA V6 - REGISTRO" TituloLog.TextColor3 = Color3.new(1,1,1)
+TituloLog.Text = "🕷️ SPIDER RUTINA V7 - REGISTRO" TituloLog.TextColor3 = Color3.new(1,1,1)
 TituloLog.Font = Enum.Font.GothamBold TituloLog.TextSize = 13 TituloLog.Parent = PanelLog
 local CajaLog = Instance.new("TextBox")
 CajaLog.Size = UDim2.new(1,-12,1,-76) CajaLog.Position = UDim2.new(0,6,0,32)
@@ -1491,11 +1678,66 @@ BolitaHUD.MouseButton1Click:Connect(function()
 end)
 BtnMinimizar.MouseButton1Click:Connect(function() PanelLog.Visible = false end)
 
+-- V7: master on/off + estado vivo arriba de la primera pestana (como el nuclear)
+V7.Log = logR
+V7.OnMaster = function(v)
+    if v then
+        Rutina.Activa = true
+        logR("🔥 SPIDER ENCENDIDO: rutina reactivada")
+    else
+        Rutina.Activa = false
+        Config.AutoFarmRoads = false
+        pcall(function() AutoFarmToggle:SetValue(false) end)
+        DriveBtn.BackgroundColor3 = Color3.fromRGB(160, 30, 40)
+        DriveBtn.Text = "🚜\nOFF"
+        applyBrake(0.8)
+        logR("🔥 SPIDER APAGADO: rutina y pistas detenidas")
+    end
+end
+task.spawn(function()
+    while vivo() do
+        task.wait(0.5)
+        local _, root, hum = getCharacterParts()
+        local texto
+        if not V7.Master then
+            texto = "🔴 APAGADO (master off)"
+        elseif Rutina.Emergencia then
+            texto = "🛑 EMERGENCIA: todo detenido"
+        elseif FuelState.IsRefueling then
+            texto = "⛽ echando gasolina al coche"
+        elseif Rutina.VolviendoBase then
+            texto = "🏠 volviendo a base por la pista"
+        elseif tick() < V7.RetroHasta then
+            texto = "🛠️ atascado: retrocediendo por puntos previos"
+        elseif V7.PileObjetivo and Config.AutoFarmRoads then
+            texto = "⛏️ desviandome a Scrap Pile en pista, sin parar"
+        elseif Config.AutoFarmRoads then
+            local vel = root and Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z).Magnitude or 0
+            texto = vel > 5 and ("🚜 avanzando por pistas (" .. math.floor(vel) .. " studs/s)") or "🚜 en pistas, arrancando..."
+        elseif Rutina.Ocupada then
+            texto = "🌅 " .. Rutina.Fase
+        elseif hum and hum.SeatPart then
+            texto = "🚗 sentado en el coche, fase: " .. Rutina.Fase
+        else
+            texto = "🧍 a pie, fase: " .. Rutina.Fase
+        end
+        V7.EstadoTexto = texto
+        local fasesOn = {}
+        if V7.Fases.Comer then table.insert(fasesOn, "comer") end
+        if V7.Fases.Gasolina then table.insert(fasesOn, "gasolina") end
+        if V7.Fases.Militar then table.insert(fasesOn, "militar") end
+        if V7.Fases.Pistas then table.insert(fasesOn, "pistas") end
+        pcall(function()
+            EstadoVivo:SetDesc(texto .. "\nFases activas: " .. table.concat(fasesOn, " · "))
+        end)
+    end
+end)
+
 -- Vigilante amanecer/noche/coche destruido (1 chequeo por segundo, sin escaneos)
 task.spawn(function()
     local eraNoche = esDeNoche()
     local ciclos = 0
-    logR("Rutina V6 lista. Fase: " .. Rutina.Fase .. " | gasolineras cache=" .. #CachePumps .. " | nodos pista=" .. #RoadNodes)
+    logR("Rutina V7 FASES lista. Fase: " .. Rutina.Fase .. " | gasolineras cache=" .. #CachePumps .. " | nodos pista=" .. #RoadNodes)
     while vivo() do
         task.wait(1)
         ciclos = ciclos + 1
@@ -1580,7 +1822,7 @@ task.spawn(function()
   while true do
     task.wait(1); ciclos=ciclos+1
     local _,root,hum=getCharacterParts()
-    if root and hum and hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and not FuelState.IsRefueling and not Rutina.Emergencia and not Rutina.VolviendoBase and not Rutina.Ocupada and vivo() then
+    if V7.Master and V7.Fases.Gasolina and root and hum and hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and not FuelState.IsRefueling and not Rutina.Emergencia and not Rutina.VolviendoBase and not Rutina.Ocupada and vivo() then
       do
         for _,entrada in ipairs(cachePumps) do
           do
