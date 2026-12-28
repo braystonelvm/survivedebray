@@ -1,5 +1,5 @@
 -- ==============================================================================
--- SPIDER GASOLINA & SCRAP CRUSHER V8 (REFACTORIZADO + AUTO-REPARACIÓN DE AUTO)
+-- SPIDER GASOLINA V8.1 (GRABADOR DE BOLITAS + 2 GALONES + AUTO-REPAIR + ANTI-ATASCO)
 -- ==============================================================================
 
 local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
@@ -14,7 +14,7 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local lp = Players.LocalPlayer
 
--- Control de generación para limpiar bucles si se re-ejecuta el script
+-- Control de generación para evitar bucles fantasma al re-ejecutar
 getgenv().SpiderV8_Gen = (getgenv().SpiderV8_Gen or 0) + 1
 local MY_GEN = getgenv().SpiderV8_Gen
 local function isAlive()
@@ -26,21 +26,22 @@ end
 -- ==============================================================================
 
 local BASE_CENTER = Vector3.new(0, 0, 0)
+local SE_CORNER = Vector3.new(40, 3, 40)        -- Esquina Sureste de la base (ajustable si es necesario)
 local DELIVERY_POINT = Vector3.new(8.0, 2.6, 29.4)
 
 local Config = {
     -- Interruptor Maestro (arranca APAGADO por defecto)
     Master = false,
 
-    -- Fases de la rutina
+    -- Fases de la rutina (por defecto: Comer + Auto-Pistas; Bolitas opcional)
     PhaseEat = true,
     PhaseFuel = true,
-    PhaseMilitary = true,
+    PhaseMilitary = false,          -- Actívalo si grabaste bolitas hacia la militar
     PhaseRoads = true,
 
     -- Auto-Reparación de vehículo al subir
     AutoRepairVehicle = true,
-    RepairInterval = 0.55,          -- Cadencia real registrada del Repair Hammer (0.51s - 0.65s)
+    RepairInterval = 0.55,          -- Cadencia real medida del Repair Hammer
 
     -- Teletransporte ZHUB (Solo objetos a tu alcance)
     AutoSendItems = true,
@@ -57,19 +58,27 @@ local Config = {
     VehicleSpeed = 115,
     MaxMapRadius = 1550,
 
-    -- Auto-Comer
+    -- Auto-Comer (primeros 20s en la mañana a 40 studs en SE)
     AutoEatEnabled = true,
     EatHealthThreshold = 60,
     EatHungerThreshold = 50,
-    EatScanRadius = 24,
+    EatScanRadius = 40,
+    MorningEatSeconds = 20,
     EatCooldown = 0.9,
 
-    -- Auto-Gasolina
+    -- Auto-Gasolina (máx 2 galones y solo si hay < 8 zombies)
     AutoRefuelEnabled = true,
     LowFuelPct = 50,
     FuelCanScanRadius = 45,
+    MaxFuelCansToUse = 2,
+    MaxZombiesAtPump = 8,
     PumpTriggerDist = 40,
     PumpCooldown = 180,
+
+    -- Grabador de Bolitas
+    AutoRecord = false,
+    StepDist = 30,
+    ShowMarkers = true,
 
     -- Rutina Día/Noche
     SecondsBeforeNight = 30
@@ -112,7 +121,11 @@ local State = {
     HudLabels = nil,
     RecentlyTeleported = {},
 
-    -- Logs
+    -- Bolitas de ruta militar
+    MilWaypoints = {},
+    MilInstances = {},
+    LastRecordPos = nil,
+
     Logs = {}
 }
 
@@ -128,10 +141,8 @@ end)
 local function addLog(msg)
     local line = os.date("%H:%M:%S") .. " " .. tostring(msg)
     table.insert(State.Logs, line)
-    if #State.Logs > 400 then
-        table.remove(State.Logs, 1)
-    end
-    print("[SpiderV8] " .. tostring(msg))
+    if #State.Logs > 400 then table.remove(State.Logs, 1) end
+    print("[SpiderV8.1] " .. tostring(msg))
 end
 
 local function flatDist(a, b)
@@ -216,13 +227,13 @@ local function applyBrake(duration)
     end)
 end
 
-local renderConn = RunService.RenderStepped:Connect(function()
+RunService.RenderStepped:Connect(function()
     if not isAlive() then return end
     pcall(function() UserInputService.MouseIconEnabled = true end)
 end)
 
 -- ==============================================================================
--- 2. AUTO-REPARACIÓN DE VEHÍCULO AL SUBIR (USANDO REPAIR HAMMER, SIN LAG)
+-- 2. AUTO-REPARACIÓN DE VEHÍCULO AL SUBIR (REPAIR HAMMER, SIN LAG)
 -- ==============================================================================
 
 local function findRepairHammer()
@@ -248,7 +259,6 @@ task.spawn(function()
             if car and seat then
                 State.LastCar, State.LastSeat = car, seat
                 State.IsRepairing = true
-
                 local char, _, hum = getCharacterParts()
                 local hammer = findRepairHammer()
                 if hammer and char and hum and hum.Health > 0 then
@@ -260,8 +270,6 @@ task.spawn(function()
                         pcall(function() repairRemote:FireServer(car) end)
                     end
                 end
-
-                -- Si el coche está destruido, disparar también su ProximityPrompt de reparación
                 if car:GetAttribute("Dead") == true or getVehicleHealthRatio(car) <= 0 then
                     for _, p in ipairs(car:GetDescendants()) do
                         if p:IsA("ProximityPrompt") and fireproximityprompt then
@@ -284,18 +292,16 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 3. AUTO-COMER
+-- 3. AUTO-COMER (ZANAHORIAS)
 -- ==============================================================================
 
 local function isGoldenCarrot(item)
-    if item:GetAttribute("Golden") == true or item:GetAttribute("Rarity") == "Golden" then
-        return true
-    end
+    if item:GetAttribute("Golden") == true or item:GetAttribute("Rarity") == "Golden" then return true end
     local mainPart = item:FindFirstChild("MainPart") or item:FindFirstChildWhichIsA("BasePart")
     return mainPart and (mainPart.Material == Enum.Material.Metal or mainPart.Color.R > 0.9)
 end
 
-local function findBestGroundFood(onlyGolden)
+local function findBestGroundFood(onlyGolden, maxScanR)
     local _, root = getCharacterParts()
     if not root then return nil end
     local dropped = workspace:FindFirstChild("DroppedItems")
@@ -303,7 +309,7 @@ local function findBestGroundFood(onlyGolden)
 
     local myPos = root.Position
     local bestItem = nil
-    local maxR = Config.EatScanRadius
+    local maxR = maxScanR or Config.EatScanRadius
     local bestDistSq = maxR * maxR
 
     for _, item in ipairs(dropped:GetChildren()) do
@@ -312,8 +318,7 @@ local function findBestGroundFood(onlyGolden)
             if not onlyGolden or isGoldenCarrot(item) then
                 local part = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
                 if part then
-                    local dx = part.Position.X - myPos.X
-                    local dz = part.Position.Z - myPos.Z
+                    local dx, dz = part.Position.X - myPos.X, part.Position.Z - myPos.Z
                     if math.abs(dx) <= maxR and math.abs(dz) <= maxR then
                         local dy = part.Position.Y - myPos.Y
                         local dSq = dx * dx + dy * dy + dz * dz
@@ -329,15 +334,14 @@ local function findBestGroundFood(onlyGolden)
     return bestItem
 end
 
-local function eatGroundFood(onlyGolden)
-    if State.IsEating or not PickUpRemote then return end
-    if (tick() - State.LastEatTick) < Config.EatCooldown then return end
-
+local function eatGroundFood(onlyGolden, maxScanR)
+    if State.IsEating or not PickUpRemote then return false end
+    if (tick() - State.LastEatTick) < Config.EatCooldown then return false end
     local char, _, hum = getCharacterParts()
-    if not hum or hum.Health <= 0 then return end
+    if not hum or hum.Health <= 0 then return false end
 
-    local targetFood = findBestGroundFood(onlyGolden)
-    if not targetFood then return end
+    local targetFood = findBestGroundFood(onlyGolden, maxScanR)
+    if not targetFood then return false end
 
     State.IsEating = true
     pcall(function() PickUpRemote:FireServer(targetFood) end)
@@ -360,26 +364,22 @@ local function eatGroundFood(onlyGolden)
     end
 
     if foodTool then
-        if foodTool.Parent ~= char then
-            hum:EquipTool(foodTool)
-            task.wait(0.05)
-        end
+        if foodTool.Parent ~= char then hum:EquipTool(foodTool); task.wait(0.05) end
         pcall(function() foodTool:Activate() end)
         local useRemote = foodTool:FindFirstChild("Use") or foodTool:FindFirstChild("Consume")
-        if useRemote and useRemote:IsA("RemoteEvent") then
-            pcall(function() useRemote:FireServer() end)
-        end
+        if useRemote and useRemote:IsA("RemoteEvent") then pcall(function() useRemote:FireServer() end) end
         task.wait(0.20)
     end
 
     State.LastEatTick = tick()
     State.IsEating = false
+    return true
 end
 
 task.spawn(function()
     while isAlive() do
         task.wait(0.4)
-        if Config.Master and Config.AutoEatEnabled and not State.Emergency then
+        if Config.Master and Config.AutoEatEnabled and not State.Emergency and not State.RoutineBusy then
             local hpPct, hungerPct = getPlayerStats()
             if hpPct <= Config.EatHealthThreshold then
                 eatGroundFood(true)
@@ -391,7 +391,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 4. AUTO-GASOLINA Y CACHÉ DE GASOLINERAS
+-- 4. AUTO-GASOLINA (SOLO 2 GALONES Y < 8 ZOMBIES)
 -- ==============================================================================
 
 local function getTruckFuel(truck)
@@ -422,59 +422,66 @@ local function getTruckFuelReceptor(truck, seat)
     return truck.PrimaryPart or seat, (refCF * CFrame.new(-3.4, 0.8, 5.2)).Position
 end
 
-local function refuelTruckFromNearbyCan()
+-- Teletransporta HASTA 2 galones cercanos al tanque del coche
+local function refuelTruckUpToMaxCans(maxCans)
     local truck, seat = getCurrentVehicle()
-    if not truck or not seat then return false end
+    if not truck and State.LastCar and State.LastCar.Parent then
+        truck = State.LastCar
+        seat = State.LastSeat or truck:FindFirstChildWhichIsA("VehicleSeat", true)
+    end
+    if not truck or not seat then return 0 end
 
     local _, root = getCharacterParts()
     local myPos = root and root.Position or seat.Position
     local receptorPart, tankWorldPos = getTruckFuelReceptor(truck, seat)
 
-    local bestCan, bestPart = nil, nil
-    local shortest = Config.FuelCanScanRadius
-
+    local cans = {}
     for _, folder in ipairs({workspace:FindFirstChild("DroppedItems"), workspace:FindFirstChild("Structures"), workspace}) do
         if folder then
             for _, item in ipairs(folder:GetChildren()) do
                 if (item:IsA("Model") or item:IsA("BasePart")) and item ~= truck and item ~= lp.Character then
                     local n = item.Name:lower()
-                    if n == "fuel" or n == "refined fuel" or n:find("fuel") or n:find("gas") then
+                    if (n == "fuel" or n == "refined fuel" or n:find("fuel") or n:find("gas")) and not n:find("mask") then
                         local p = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart"))
                         if p then
                             local d = (p.Position - myPos).Magnitude
-                            if d < shortest then
-                                shortest = d
-                                bestCan = item
-                                bestPart = p
+                            if d <= Config.FuelCanScanRadius then
+                                table.insert(cans, { Item = item, Part = p, Dist = d })
                             end
                         end
                     end
                 end
             end
         end
-        if bestCan then break end
+        if #cans > 0 then break end
     end
 
-    if bestCan and bestPart then
+    table.sort(cans, function(a, b) return a.Dist < b.Dist end)
+    local used = 0
+    local limit = math.min(#cans, maxCans or Config.MaxFuelCansToUse)
+    for i = 1, limit do
+        local c = cans[i]
         local targetCF = CFrame.new(tankWorldPos)
-        if bestCan:IsA("Model") then
-            for _, p in ipairs(bestCan:GetDescendants()) do
+        if c.Item:IsA("Model") then
+            for _, p in ipairs(c.Item:GetDescendants()) do
                 if p:IsA("BasePart") then p.Anchored = false end
             end
-            bestCan:PivotTo(targetCF)
+            c.Item:PivotTo(targetCF)
         else
-            bestPart.Anchored = false
-            bestPart.CFrame = targetCF
+            c.Part.Anchored = false
+            c.Part.CFrame = targetCF
         end
         if firetouchinterest and receptorPart then
             pcall(function()
-                firetouchinterest(bestPart, receptorPart, 0)
-                firetouchinterest(bestPart, receptorPart, 1)
+                firetouchinterest(c.Part, receptorPart, 0)
+                firetouchinterest(c.Part, receptorPart, 1)
             end)
         end
-        return true
+        used = used + 1
+        task.wait(0.25)
     end
-    return false
+    addLog("Galones teletransportados al tanque: " .. used)
+    return used
 end
 
 local function registerGasStations(onlyNew)
@@ -489,10 +496,7 @@ local function registerGasStations(onlyNew)
                     if part then
                         local exists = false
                         for _, e in ipairs(State.Pumps) do
-                            if (e.pos - part.Position).Magnitude < 1 then
-                                exists = true
-                                break
-                            end
+                            if (e.pos - part.Position).Magnitude < 1 then exists = true; break end
                         end
                         if not exists then
                             table.insert(State.Pumps, { prompt = d, pos = part.Position })
@@ -511,7 +515,7 @@ end
 registerGasStations(false)
 
 -- ==============================================================================
--- 5. TELETRANSPORTE ZHUB PURO (ALCANCE CERCANO 8-12 STUDS -> BASE)
+-- 5. TELETRANSPORTE ZHUB (ALCANCE 8-12 STUDS -> BASE)
 -- ==============================================================================
 
 local function isMovableResource(entity)
@@ -547,11 +551,7 @@ local function pulseItemToBase(entity, mainPart)
     local spreadZ = (math.random() - 0.5) * 4.0
     local targetCF = CFrame.new(DELIVERY_POINT + Vector3.new(spreadX, 0, spreadZ))
 
-    if entity:IsA("Model") then
-        entity:PivotTo(targetCF)
-    else
-        mainPart.CFrame = targetCF
-    end
+    if entity:IsA("Model") then entity:PivotTo(targetCF) else mainPart.CFrame = targetCF end
     mainPart.AssemblyLinearVelocity = Vector3.zero
     mainPart.AssemblyAngularVelocity = Vector3.zero
 end
@@ -566,7 +566,6 @@ task.spawn(function()
                 local myPos = root.Position
                 local candidates = {}
                 local now = tick()
-
                 for _, item in ipairs(dropped:GetChildren()) do
                     if not (State.RecentlyTeleported[item] and now < State.RecentlyTeleported[item]) then
                         if isMovableResource(item) then
@@ -581,15 +580,12 @@ task.spawn(function()
                         end
                     end
                 end
-
                 table.sort(candidates, function(a, b) return a.Dist < b.Dist end)
                 local count = math.min(#candidates, Config.ItemsPerPulse)
                 for i = 1, count do
                     local c = candidates[i]
                     State.RecentlyTeleported[c.Entity] = now + 0.15
-                    task.spawn(function()
-                        pulseItemToBase(c.Entity, c.Part)
-                    end)
+                    task.spawn(function() pulseItemToBase(c.Entity, c.Part) end)
                 end
             end
         end
@@ -597,7 +593,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 6. MAPEO DE PISTAS Y CONDUCCIÓN AUTOMÁTICA
+-- 6. MAPEO DE PISTAS Y CONDUCCIÓN CON ANTI-ATASCO LATERAL + PIVOT
 -- ==============================================================================
 
 local function isRoadObject(obj)
@@ -628,35 +624,29 @@ end
 task.spawn(function()
     local mapFolder = workspace:FindFirstChild("Map") or workspace:FindFirstChild("Tiles") or workspace
     for _, desc in ipairs(mapFolder:GetDescendants()) do
-        if isRoadObject(desc) then
-            registerRoadPiece(desc)
-        end
+        if isRoadObject(desc) then registerRoadPiece(desc) end
     end
     addLog("Nodos de pista cacheados: " .. #State.RoadNodes)
 end)
 
 local function getRoadInfoAtPosition(pos, respectMaxRadius)
-    local bestNode = nil
-    local minEdgeDist = math.huge
-    local closestPoint = pos
-
+    local bestNode, minEdgeDist, closestPoint = nil, math.huge, pos
     for _, node in ipairs(State.RoadNodes) do
         if not respectMaxRadius or node.DistBase <= Config.MaxMapRadius then
             local halfX = math.max(node.Size.X * 0.48, 13)
             local halfZ = math.max(node.Size.Z * 0.48, 13)
-            local dx = math.abs(pos.X - node.Pos.X)
-            local dz = math.abs(pos.Z - node.Pos.Z)
-
+            local dx, dz = math.abs(pos.X - node.Pos.X), math.abs(pos.Z - node.Pos.Z)
             if (dx - halfX) < minEdgeDist and (dz - halfZ) < minEdgeDist then
-                local overX = math.max(0, dx - halfX)
-                local overZ = math.max(0, dz - halfZ)
+                local overX, overZ = math.max(0, dx - halfX), math.max(0, dz - halfZ)
                 local edgeDist = math.sqrt(overX * overX + overZ * overZ)
                 if edgeDist < minEdgeDist then
                     minEdgeDist = edgeDist
                     bestNode = node
-                    local cx = math.clamp(pos.X - node.Pos.X, -halfX + 4, halfX - 4)
-                    local cz = math.clamp(pos.Z - node.Pos.Z, -halfZ + 4, halfZ - 4)
-                    closestPoint = Vector3.new(node.Pos.X + cx, node.Pos.Y, node.Pos.Z + cz)
+                    closestPoint = Vector3.new(
+                        node.Pos.X + math.clamp(pos.X - node.Pos.X, -halfX + 4, halfX - 4),
+                        node.Pos.Y,
+                        node.Pos.Z + math.clamp(pos.Z - node.Pos.Z, -halfZ + 4, halfZ - 4)
+                    )
                 end
             end
         end
@@ -676,17 +666,13 @@ local function isStraightLineOnRoad(p1, p2)
 end
 
 local function buildForwardRoadChain(startPos, currentDir, returnToBase)
-    local chain = {}
+    local chain, used, now = {}, {}, tick()
     local curPos = startPos
     local curDir = (currentDir and currentDir.Magnitude > 0.05) and currentDir.Unit or Vector3.new(0, 0, 1)
-    local used = {}
-    local now = tick()
 
     for _ = 1, 5 do
-        local bestNode = nil
-        local bestScore = math.huge
+        local bestNode, bestScore = nil, math.huge
         local curDistBase = flatDist(curPos, BASE_CENTER)
-
         for _, node in ipairs(State.RoadNodes) do
             if not used[node] and node.DistBase <= Config.MaxMapRadius then
                 local diff = Vector3.new(node.Pos.X - curPos.X, 0, node.Pos.Z - curPos.Z)
@@ -702,31 +688,47 @@ local function buildForwardRoadChain(startPos, currentDir, returnToBase)
                         local backwardPenalty = (dot < -0.25) and 350 or ((dot < 0.15) and 90 or 0)
                         score = dist + backwardPenalty - (dot * 45) - unvisitedBonus
                     end
-                    if score < bestScore then
-                        bestScore = score
-                        bestNode = node
-                    end
+                    if score < bestScore then bestScore = score; bestNode = node end
                 end
             end
         end
-
         if bestNode then
             used[bestNode] = true
             table.insert(chain, bestNode)
-            local stepVec = Vector3.new(bestNode.Pos.X - curPos.X, 0, bestNode.Pos.Z - curPos.Z)
-            if stepVec.Magnitude > 0.1 then curDir = stepVec.Unit end
+            local sv = Vector3.new(bestNode.Pos.X - curPos.X, 0, bestNode.Pos.Z - curPos.Z)
+            if sv.Magnitude > 0.1 then curDir = sv.Unit end
             curPos = bestNode.Pos
         else
             break
         end
     end
-
     return chain
+end
+
+local function triplePivotUnstuck(car, seat)
+    if not car or not seat then return end
+    local function zeroVel()
+        for _, p in ipairs(car:GetDescendants()) do
+            if p:IsA("BasePart") then
+                p.AssemblyLinearVelocity = Vector3.zero
+                p.AssemblyAngularVelocity = Vector3.zero
+            end
+        end
+    end
+    local cf = car:GetPivot()
+    local look = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+    look = (look.Magnitude > 0.1) and look.Unit or Vector3.new(0, 0, 1)
+
+    local p1 = cf.Position + Vector3.new(0, 4, 0) - look * 4
+    car:PivotTo(CFrame.lookAt(p1, p1 + look)); zeroVel(); task.wait(0.1)
+    local p2 = car:GetPivot().Position + Vector3.new(0, 4.5, 0)
+    car:PivotTo(CFrame.lookAt(p2, p2 + look)); zeroVel(); task.wait(0.1)
+    local p3 = car:GetPivot().Position + Vector3.new(0, 5, 0)
+    car:PivotTo(CFrame.lookAt(p3, p3 + look)); zeroVel()
 end
 
 RunService.Heartbeat:Connect(function()
     if not isAlive() or not Config.Master or not Config.AutoFarmRoads or State.Emergency then return end
-
     local _, root, hum = getCharacterParts()
     if not root or not hum or hum.Health <= 0 then return end
     if not hum.SeatPart or not hum.SeatPart:IsA("VehicleSeat") then return end
@@ -734,7 +736,7 @@ RunService.Heartbeat:Connect(function()
     local myPos = root.Position
     local now = tick()
 
-    -- Anti-atasco de pista (si en 20s no avanza neto fuera de una caja de 36x36)
+    -- Anti-atasco pista (si en 20s no sale de una caja 36x36, retrocede y gira 90°)
     if (now - State.LastHistoryTick) >= 1.0 then
         State.LastHistoryTick = now
         table.insert(State.History, { Pos = myPos, T = now })
@@ -753,19 +755,15 @@ RunService.Heartbeat:Connect(function()
             State.RouteChanges = State.RouteChanges + 1
             local destRetro = State.History[1].Pos
             for _, h in ipairs(State.History) do
-                if flatDist(h.Pos, myPos) >= 35 then
-                    destRetro = h.Pos
-                    break
-                end
+                if flatDist(h.Pos, myPos) >= 35 then destRetro = h.Pos; break end
             end
             State.ReverseDest = destRetro
-            State.ReverseUntil = now + 3.8
+            State.ReverseUntil = now + 3.5
             table.clear(State.History)
-            addLog("🛠️ Anti-atasco pista #" .. State.RouteChanges .. ": retrocediendo y girando ruta")
+            addLog("🛠️ Anti-atasco pista #" .. State.RouteChanges .. ": retrocediendo y cambiando ruta")
         end
     end
 
-    -- Ejecución de retroceso y giro de 90° al terminar
     if now < State.ReverseUntil and State.ReverseDest then
         local diffR = Vector3.new(State.ReverseDest.X - myPos.X, 0, State.ReverseDest.Z - myPos.Z)
         if diffR.Magnitude <= 6 then
@@ -798,7 +796,7 @@ RunService.Heartbeat:Connect(function()
 
     currentRoad.LastVisited = now
 
-    -- Desvío leve a Scrap Pile SOLO si está dentro de la pista y fuera de fase militar
+    -- Desvío leve a Scrap Pile SOLO en pista y fuera de fase militar
     if Config.PhaseRoads and not State.InMilitary then
         if (now - State.PilesTick) >= 3.0 then
             State.PilesTick = now
@@ -818,8 +816,7 @@ RunService.Heartbeat:Connect(function()
 
         local targetPile = State.PileTarget
         if targetPile and (not targetPile.Inst.Parent or targetPile.Inst:GetAttribute("Dead") == true) then
-            targetPile = nil
-            State.PileTarget = nil
+            targetPile = nil; State.PileTarget = nil
         end
 
         if not targetPile then
@@ -831,10 +828,7 @@ RunService.Heartbeat:Connect(function()
                     local dP = diffP.Magnitude
                     if dP > 7 and dP < bestDist and diffP.Unit:Dot(State.CurrentDir) > 0.25 then
                         local _, pileEdge = getRoadInfoAtPosition(pile.Pos, true)
-                        if pileEdge <= 2.2 then
-                            bestDist = dP
-                            targetPile = pile
-                        end
+                        if pileEdge <= 2.2 then bestDist = dP; targetPile = pile end
                     end
                 end
             end
@@ -882,7 +876,7 @@ RunService.Heartbeat:Connect(function()
 end)
 
 -- ==============================================================================
--- 7. NAVEGACIÓN A PIE, RESCATE Y RUTINA DÍA/NOCHE
+-- 7. NAVEGACIÓN A PIE, CONDUCCIÓN A PUNTO (EVASIÓN OBSTÁCULOS) Y RUTINA
 -- ==============================================================================
 
 local function countZombies(pos, radius)
@@ -892,9 +886,7 @@ local function countZombies(pos, radius)
         if ent:IsA("Model") and ent ~= lp.Character and not Players:GetPlayerFromCharacter(ent) then
             local e = ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart
             local h = ent:FindFirstChildOfClass("Humanoid")
-            if e and (not h or h.Health > 0) and flatDist(e.Position, pos) <= radius then
-                n = n + 1
-            end
+            if e and (not h or h.Health > 0) and flatDist(e.Position, pos) <= radius then n = n + 1 end
         end
     end
     return n
@@ -902,9 +894,7 @@ end
 
 local function isNight()
     local n = workspace:GetAttribute("Night")
-    if n == nil then
-        n = (Lighting.ClockTime >= 18.0 or Lighting.ClockTime <= 6.0)
-    end
+    if n == nil then n = (Lighting.ClockTime >= 18.0 or Lighting.ClockTime <= 6.0) end
     return n == true
 end
 
@@ -925,35 +915,11 @@ local function secondsToNight()
             local m, s = txt:match("(%d+):(%d+)")
             if m and s and not txt:find("revivir") and not txt:find("espera") and not txt:find("survived") then
                 local secs = tonumber(m) * 60 + tonumber(s)
-                if secs > 0 and (not best or secs < best) then
-                    best = secs
-                end
+                if secs > 0 and (not best or secs < best) then best = secs end
             end
         end
     end
     return best
-end
-
-local function triplePivotUnstuck(car, seat)
-    if not car or not seat then return end
-    local function zeroVel()
-        for _, p in ipairs(car:GetDescendants()) do
-            if p:IsA("BasePart") then
-                p.AssemblyLinearVelocity = Vector3.zero
-                p.AssemblyAngularVelocity = Vector3.zero
-            end
-        end
-    end
-    local cf = car:GetPivot()
-    local look = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
-    look = (look.Magnitude > 0.1) and look.Unit or Vector3.new(0, 0, 1)
-
-    local p1 = cf.Position + Vector3.new(0, 4, 0) - look * 4
-    car:PivotTo(CFrame.lookAt(p1, p1 + look)); zeroVel(); task.wait(0.1)
-    local p2 = car:GetPivot().Position + Vector3.new(0, 4.5, 0)
-    car:PivotTo(CFrame.lookAt(p2, p2 + look)); zeroVel(); task.wait(0.1)
-    local p3 = car:GetPivot().Position + Vector3.new(0, 5, 0)
-    car:PivotTo(CFrame.lookAt(p3, p3 + look)); zeroVel()
 end
 
 local function walkToPoint(dest, maxSecs)
@@ -973,43 +939,30 @@ local function walkToPoint(dest, maxSecs)
             if wp.Position.Y - root.Position.Y > 3.5 then
                 local meta = wp.Position + Vector3.new(0, 3, 0)
                 local fromPos = root.Position
-                for step = 1, 20 do
-                    root.CFrame = CFrame.new(fromPos:Lerp(meta, step / 20))
-                    task.wait(0.05)
-                end
+                for step = 1, 20 do root.CFrame = CFrame.new(fromPos:Lerp(meta, step / 20)); task.wait(0.05) end
             end
-
             hum:MoveTo(wp.Position)
             local bestDist, lastProgress, wpStart = 999, tick(), tick()
             while flatDist(root.Position, wp.Position) > 3 and (tick() - wpStart) < 8 and tick() < deadline and not State.Emergency do
                 local d = flatDist(root.Position, wp.Position)
-                if d < bestDist - 1 then
-                    bestDist = d
-                    lastProgress = tick()
-                end
+                if d < bestDist - 1 then bestDist = d; lastProgress = tick() end
                 if (tick() - lastProgress) > 1.2 then
                     unstuckLevel = unstuckLevel + 1
                     local dir = Vector3.new(dest.X - root.Position.X, 0, dest.Z - root.Position.Z)
                     dir = (dir.Magnitude > 0.1) and dir.Unit or Vector3.new(0, 0, 1)
                     local side = Vector3.new(-dir.Z, 0, dir.X)
-
                     if unstuckLevel == 1 then
                         hum.Jump = true; task.wait(0.35); hum.Jump = true
                         hum:MoveTo(root.Position + side * 10); task.wait(0.8)
                         hum.Jump = true; hum:MoveTo(root.Position - side * 10); task.wait(0.8)
                     elseif unstuckLevel == 2 then
                         for _ = 1, 6 do hum.Jump = true; hum:MoveTo(root.Position + dir * 8); task.wait(0.45) end
-                    elseif unstuckLevel == 3 then
-                        root.AssemblyLinearVelocity = dir * 25 + Vector3.new(0, 45, 0); task.wait(1)
                     else
-                        for _ = 1, 25 do root.CFrame = CFrame.new(root.Position + Vector3.new(0, 0.9, 0) + dir * 0.5); task.wait(0.05) end
-                        for _ = 1, 25 do root.CFrame = CFrame.new(root.Position + dir * 1.4); task.wait(0.05) end
+                        root.AssemblyLinearVelocity = dir * 25 + Vector3.new(0, 45, 0); task.wait(0.9)
                         unstuckLevel = 0
                     end
-                    stuck = true
-                    break
+                    stuck = true; break
                 end
-
                 local avoid = Vector3.zero
                 local folder = workspace:FindFirstChild("Characters") or workspace
                 for _, ent in ipairs(folder:GetChildren()) do
@@ -1018,16 +971,13 @@ local function walkToPoint(dest, maxSecs)
                         if e then
                             local off = root.Position - e.Position
                             local dZ = off.Magnitude
-                            if dZ <= 14 and dZ > 0.5 then
-                                avoid = avoid + (Vector3.new(off.X, 0, off.Z).Unit * (15 - dZ) * 1.8)
-                            end
+                            if dZ <= 14 and dZ > 0.5 then avoid = avoid + (Vector3.new(off.X, 0, off.Z).Unit * (15 - dZ) * 1.8) end
                         end
                     end
                 end
                 if avoid.Magnitude > 0 then
                     local h = Vector3.new(wp.Position.X - root.Position.X, 0, wp.Position.Z - root.Position.Z)
-                    local run = (h.Unit + avoid).Unit
-                    hum:MoveTo(root.Position + run * 10)
+                    hum:MoveTo(root.Position + (h.Unit + avoid).Unit * 10)
                 end
                 task.wait(0.15)
             end
@@ -1039,16 +989,10 @@ end
 
 local function findMyCar()
     local truck, seat = getCurrentVehicle()
-    if truck and seat then
-        State.LastCar, State.LastSeat = truck, seat
-        return truck, seat
-    end
+    if truck and seat then State.LastCar, State.LastSeat = truck, seat; return truck, seat end
     if State.LastCar and State.LastCar.Parent then
         local s = State.LastCar:FindFirstChild("DriveSeat") or State.LastCar:FindFirstChildWhichIsA("VehicleSeat", true)
-        if s then
-            State.LastSeat = s
-            return State.LastCar, s
-        end
+        if s then State.LastSeat = s; return State.LastCar, s end
     end
     local _, root = getCharacterParts()
     if not root then return nil, nil end
@@ -1058,8 +1002,7 @@ local function findMyCar()
         if model:IsA("Model") then
             local s = model:FindFirstChild("DriveSeat") or model:FindFirstChildWhichIsA("VehicleSeat")
             if s and flatDist(s.Position, root.Position) < minDist then
-                minDist = flatDist(s.Position, root.Position)
-                best, bestSeat = model, s
+                minDist = flatDist(s.Position, root.Position); best, bestSeat = model, s
             end
         end
     end
@@ -1068,20 +1011,16 @@ local function findMyCar()
 end
 
 local function rescueAndBoardCar()
-    local char, root, hum = getCharacterParts()
+    local _, root, hum = getCharacterParts()
     if not root or not hum or hum.Health <= 0 then return false end
     local car, seat = findMyCar()
     if not car or not seat then return false end
-    if hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and getVehicleHealthRatio(car) > 0 then
-        return true
-    end
+    if hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and getVehicleHealthRatio(car) > 0 then return true end
     if hum.SeatPart then hum.Jump = true; task.wait(0.8) end
 
     local deadline = tick() + 30
     while tick() < deadline and not State.Emergency and isAlive() do
-        if hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and getVehicleHealthRatio(car) > 0 then
-            break
-        end
+        if hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") and getVehicleHealthRatio(car) > 0 then break end
         local hood = (seat.CFrame * CFrame.new(0, 0, -6.5)).Position
         if flatDist(root.Position, hood) <= 6.5 then
             if car:GetAttribute("Dead") == true or getVehicleHealthRatio(car) <= 0 then
@@ -1107,6 +1046,7 @@ local function rescueAndBoardCar()
     return (hum.SeatPart and hum.SeatPart:IsA("VehicleSeat")) == true
 end
 
+-- Conducción a punto con evasión lateral de otros autos/obstáculos + Triple Pivot
 local function driveToPoint(dest, maxSecs, tolerance)
     local _, root, hum = getCharacterParts()
     if not root or not hum or not hum.SeatPart then
@@ -1125,30 +1065,44 @@ local function driveToPoint(dest, maxSecs, tolerance)
             if not root then return false end
             lastPos, lastAdvance = root.Position, tick()
         end
+
         local diff = Vector3.new(dest.X - root.Position.X, 0, dest.Z - root.Position.Z)
         local dir = diff.Unit
         State.CurrentDir = dir
         root.AssemblyLinearVelocity = Vector3.new(dir.X * Config.VehicleSpeed, root.AssemblyLinearVelocity.Y, dir.Z * Config.VehicleSpeed)
 
-        if flatDist(root.Position, lastPos) >= 2 then
+        if flatDist(root.Position, lastPos) >= 2.2 then
             lastPos, lastAdvance = root.Position, tick()
-        elseif (tick() - lastAdvance) >= 3.5 then
+        elseif (tick() - lastAdvance) >= 2.8 then
             unstucks = unstucks + 1
-            if unstucks > 2 then return false end
-            triplePivotUnstuck(car, seat)
+            if unstucks == 1 then
+                -- Maniobra lateral rápida para rodear coche botado u obstáculo
+                local right = Vector3.new(-dir.Z, 0, dir.X)
+                root.AssemblyLinearVelocity = (-dir * 40) + (right * 35)
+                task.wait(0.45)
+                root.AssemblyLinearVelocity = (right * 45) + (dir * 25)
+                task.wait(0.45)
+            elseif unstucks == 2 then
+                local left = Vector3.new(dir.Z, 0, -dir.X)
+                root.AssemblyLinearVelocity = (-dir * 40) + (left * 35)
+                task.wait(0.45)
+                triplePivotUnstuck(car, seat)
+            else
+                return false
+            end
             lastPos, lastAdvance = root.Position, tick()
         end
         task.wait(0.1)
     end
-    applyBrake(0.5)
+    applyBrake(0.4)
     return flatDist(root.Position, dest) <= (tolerance or 18) + 10
 end
 
 local function refuelAtPump(pumpEntry)
     local _, root, hum = getCharacterParts()
     if not root or not hum then return false end
-    if countZombies(pumpEntry.pos, 40) > 8 then
-        addLog("Más de 8 zombies en gasolinera, salto.")
+    if countZombies(pumpEntry.pos, 40) >= Config.MaxZombiesAtPump then
+        addLog("Demasiados zombies (>=8) en gasolinera, NO bajo.")
         return false
     end
 
@@ -1159,20 +1113,24 @@ local function refuelAtPump(pumpEntry)
     local _, seat = findMyCar()
     if hum.SeatPart then hum.Jump = true; task.wait(0.8) end
 
-    local ok = walkToPoint(pumpEntry.pos + Vector3.new(0, 0, 5), 50)
+    local ok = walkToPoint(pumpEntry.pos + Vector3.new(0, 0, 5), 45)
     if ok and pumpEntry.prompt.Enabled and fireproximityprompt then
+        -- Sacar solo 2 galones del surtidor
         local hold = pumpEntry.prompt.HoldDuration
         pumpEntry.prompt.HoldDuration = 0
-        pcall(function() fireproximityprompt(pumpEntry.prompt, 0) end)
-        task.wait(0.5)
+        for _ = 1, Config.MaxFuelCansToUse do
+            pcall(function() fireproximityprompt(pumpEntry.prompt, 0) end)
+            task.wait(0.45)
+        end
         pumpEntry.prompt.HoldDuration = hold
     end
-    task.wait(1.5)
-    refuelTruckFromNearbyCan()
+    task.wait(0.8)
+    refuelTruckUpToMaxCans(Config.MaxFuelCansToUse)
+
     if seat then
-        walkToPoint(seat.Position, 50)
+        walkToPoint(seat.Position, 45)
         pcall(function() seat:Sit(hum) end)
-        task.wait(0.8)
+        task.wait(0.7)
     end
 
     State.IsRefueling = false
@@ -1180,41 +1138,64 @@ local function refuelAtPump(pumpEntry)
     return ok
 end
 
--- Bolitas editables de la ruta militar
-local WaypointsMil, WaypointInst = {}, {}
+-- ==============================================================================
+-- 8. GRABADOR DE BOLITAS (AUTO-GRABAR + IMPORT/EXPORT JSON)
+-- ==============================================================================
+
 local MilFolder = workspace:FindFirstChild("SpiderRutinaBolitas")
 if not MilFolder then
     MilFolder = Instance.new("Folder")
     MilFolder.Name = "SpiderRutinaBolitas"
     MilFolder.Parent = workspace
 end
-local ShowBalls, EditBalls, DragBall, DragHeight = true, false, nil, 0
 
-local function createBall(pos, i)
+local function createBall(pos, index)
     local p = Instance.new("Part")
-    p.Name = "Bolita_" .. i
+    p.Name = "Bolita_" .. index
     p.Shape = Enum.PartType.Ball
     p.Size = Vector3.new(1.8, 1.8, 1.8)
     p.Material = Enum.Material.Neon
-    p.Color = (i == 1) and Color3.fromRGB(0, 255, 120) or Color3.fromRGB(255, 220, 0)
+    p.Color = (index == 1) and Color3.fromRGB(0, 255, 120) or Color3.fromRGB(255, 220, 0)
     p.Anchored = true
     p.CanCollide = false
     p.CanTouch = false
-    p.CanQuery = true
+    p.CanQuery = false
     p.CastShadow = false
     p.Position = pos - Vector3.new(0, 1.4, 0)
-    p.Transparency = ShowBalls and 0 or 1
+    p.Transparency = Config.ShowMarkers and 0 or 1
     p.Parent = MilFolder
-    WaypointInst[i] = p
+    State.MilInstances[index] = p
 end
 
 local function redrawBalls()
     MilFolder:ClearAllChildren()
-    table.clear(WaypointInst)
-    for i, pos in ipairs(WaypointsMil) do
+    table.clear(State.MilInstances)
+    for i, pos in ipairs(State.MilWaypoints) do
         createBall(pos, i)
     end
 end
+
+-- Bucle ligero de auto-grabado de bolitas al moverse
+task.spawn(function()
+    while isAlive() do
+        task.wait(0.3)
+        if Config.AutoRecord then
+            local _, root = getCharacterParts()
+            if root then
+                local pos = root.Position
+                if not State.LastRecordPos or (pos - State.LastRecordPos).Magnitude >= Config.StepDist then
+                    State.LastRecordPos = pos
+                    table.insert(State.MilWaypoints, pos)
+                    createBall(pos, #State.MilWaypoints)
+                end
+            end
+        end
+    end
+end)
+
+-- ==============================================================================
+-- 9. RUTINA MAÑANA Y RETORNO A LA ESQUINA SURESTE
+-- ==============================================================================
 
 local function runMorningRoutine()
     if State.RoutineBusy or State.Emergency or not Config.Master then return end
@@ -1224,26 +1205,33 @@ local function runMorningRoutine()
         if not root or not hum then return end
         findMyCar()
 
+        -- Fase 1: Comer zanahorias durante 20s en la esquina Sureste (40 studs)
         if Config.PhaseEat then
-            State.PhaseText = "🌅 Fase 1: Comiendo zanahorias"
+            State.PhaseText = "🌅 Fase 1: Comiendo zanahorias (SE)"
             if hum.SeatPart then hum.Jump = true; task.wait(0.8) end
-            local cornerSE = Vector3.new(40, 3, 40)
             local startEat = tick()
-            walkToPoint(cornerSE, 15)
-            local oldR = Config.EatScanRadius
-            Config.EatScanRadius = 40
-            while (tick() - startEat) < 20 and not State.Emergency and Config.Master do
+            while (tick() - startEat) < Config.MorningEatSeconds and not State.Emergency and Config.Master do
                 local _, h = getPlayerStats()
-                if h >= 90 then break end
-                eatGroundFood(false)
-                task.wait(0.95)
+                if h >= 95 then break end
+                local food = findBestGroundFood(false, 40)
+                if food then
+                    local fPart = food:IsA("BasePart") and food or (food.PrimaryPart or food:FindFirstChildWhichIsA("BasePart"))
+                    if fPart and flatDist(root.Position, fPart.Position) > 6 then
+                        walkToPoint(fPart.Position, 5)
+                    end
+                    eatGroundFood(false, 40)
+                else
+                    walkToPoint(SE_CORNER, 6)
+                end
+                task.wait(0.6)
             end
-            Config.EatScanRadius = oldR
         end
 
+        -- Volver al coche y reparar al subir
         State.PhaseText = "🚗 Volviendo al coche"
         rescueAndBoardCar()
 
+        -- Fase 2: Gasolinera cercana si hay tanque bajo (solo 2 galones, <8 zombies)
         local car = findMyCar()
         local _, _, pct = getTruckFuel(car)
         if Config.PhaseFuel and pct <= Config.LowFuelPct and #State.Pumps > 0 and Config.Master then
@@ -1262,18 +1250,20 @@ local function runMorningRoutine()
             end
         end
 
-        if Config.PhaseMilitary and #WaypointsMil > 0 and Config.Master then
+        -- Fase 3: Ruta de bolitas grabadas (opcional). Al terminar la última bolita, sigue directo a pistas
+        if Config.PhaseMilitary and #State.MilWaypoints > 0 and Config.Master then
             State.InMilitary = true
-            State.PhaseText = "🎯 Fase 3: Ruta bolitas militar"
-            for _, pos in ipairs(WaypointsMil) do
+            State.PhaseText = "🎯 Fase 3: Recorriendo bolitas"
+            for _, pos in ipairs(State.MilWaypoints) do
                 if State.Emergency or State.ReturningBase or not Config.Master then break end
                 driveToPoint(pos, 180, 18)
             end
         end
         State.InMilitary = false
 
+        -- Fase 4: Auto-ruta de pistas desde donde quedó (o desde la última bolita)
         if Config.PhaseRoads and not State.Emergency and not State.ReturningBase and Config.Master then
-            State.PhaseText = "🚜 Fase 4: Destrozo por pistas"
+            State.PhaseText = "🚜 Fase 4: Auto-Pistas"
             Config.AutoFarmRoads = true
         end
     end)
@@ -1285,18 +1275,18 @@ end
 local function returnToBase()
     if State.ReturningBase then return end
     State.ReturningBase = true
-    State.PhaseText = "🏠 Volviendo a base"
+    State.PhaseText = "🏠 Volviendo a base (SE)"
     Config.AutoFarmRoads = false
     task.spawn(function()
         pcall(function()
             for _ = 1, 12 do
                 if State.Emergency or not Config.Master then break end
                 local _, root = getCharacterParts()
-                if not root or flatDist(root.Position, BASE_CENTER) <= 60 then break end
-                local dir = Vector3.new(BASE_CENTER.X - root.Position.X, 0, BASE_CENTER.Z - root.Position.Z).Unit
+                if not root or flatDist(root.Position, SE_CORNER) <= 45 then break end
+                local dir = Vector3.new(SE_CORNER.X - root.Position.X, 0, SE_CORNER.Z - root.Position.Z).Unit
                 local chain = buildForwardRoadChain(root.Position, dir, true)
                 if #chain == 0 then
-                    driveToPoint(Vector3.new(0, 3, 0), 180, 40)
+                    driveToPoint(SE_CORNER, 180, 22)
                     break
                 end
                 for _, node in ipairs(chain) do
@@ -1304,19 +1294,20 @@ local function returnToBase()
                     driveToPoint(node.Pos, 90, 18)
                 end
             end
+            driveToPoint(SE_CORNER, 60, 15)
             applyBrake(0.8)
-            State.PhaseText = "🏠 En base"
+            State.PhaseText = "🏠 En base (SE)"
         end)
         State.ReturningBase = false
     end)
 end
 
 -- ==============================================================================
--- 8. INTERFAZ FLUENT ORDENADA (ARRANCA DESACTIVADO)
+-- 10. INTERFAZ FLUENT ORDENADA (ARRANCA DESACTIVADO)
 -- ==============================================================================
 
 local Window = Fluent:CreateWindow({
-    Title = "SPIDER GASOLINA V8 | AUTO-REPAIR + RUTINA",
+    Title = "SPIDER GASOLINA V8.1 | BOLITAS + AUTO-REPAIR",
     SubTitle = "Control Total en Pestaña Principal",
     TabWidth = 155,
     Size = UDim2.fromOffset(610, 520),
@@ -1327,11 +1318,10 @@ local Window = Fluent:CreateWindow({
 
 local Tabs = {
     Principal = Window:AddTab({ Title = "Principal", Icon = "home" }),
+    Recorder  = Window:AddTab({ Title = "Grabador / JSON", Icon = "map-pin" }),
     Transport = Window:AddTab({ Title = "Teletransporte", Icon = "zap" }),
     RoadFarm  = Window:AddTab({ Title = "Auto-Pistas", Icon = "truck" }),
-    AutoEat   = Window:AddTab({ Title = "Auto-Comer", Icon = "utensils" }),
-    Fuel      = Window:AddTab({ Title = "Auto-Gasolina", Icon = "fuel" }),
-    Rutina    = Window:AddTab({ Title = "Rutina", Icon = "sunrise" })
+    Fuel      = Window:AddTab({ Title = "Auto-Gasolina", Icon = "fuel" })
 }
 
 local StatusParagraph = Tabs.Principal:AddParagraph({
@@ -1342,9 +1332,9 @@ local StatusParagraph = Tabs.Principal:AddParagraph({
 local DriveBtn = nil
 local AutoFarmToggle = nil
 
-local MasterToggle = Tabs.Principal:AddToggle("MasterToggleV8", {
+local MasterToggle = Tabs.Principal:AddToggle("MasterToggleV81", {
     Title = "🔥 SPIDER ENCENDIDO / APAGADO TOTAL",
-    Description = "Arranca apagado. Actívalo para encender rutina, pistas y envío.",
+    Description = "Empieza apagado. Actívalo para iniciar rutina, pistas y envío.",
     Default = false,
     Callback = function(v)
         Config.Master = v
@@ -1357,11 +1347,9 @@ local MasterToggle = Tabs.Principal:AddToggle("MasterToggleV8", {
             end
             applyBrake(0.8)
             State.PhaseText = "🔴 Apagado (En espera)"
-            addLog("Master OFF: todo detenido")
         else
             State.Emergency = false
             State.PhaseText = "🟢 Encendido (Esperando fase)"
-            addLog("Master ON: sistema activado")
         end
     end
 })
@@ -1374,78 +1362,118 @@ Tabs.Principal:AddToggle("AutoRepairCarToggle", {
 })
 
 Tabs.Principal:AddSection("Fases de la Rutina")
-Tabs.Principal:AddToggle("FaseComerV8", { Title = "🌅 Fase 1: Comer zanahorias", Default = true, Callback = function(v) Config.PhaseEat = v end })
-Tabs.Principal:AddToggle("FaseGasV8",   { Title = "⛽ Fase 2: Gasolina", Default = true, Callback = function(v) Config.PhaseFuel = v end })
-Tabs.Principal:AddToggle("FaseMilV8",   { Title = "🎯 Fase 3: Militar (bolitas)", Default = true, Callback = function(v) Config.PhaseMilitary = v end })
-Tabs.Principal:AddToggle("FasePistaV8", { Title = "🚜 Fase 4: Campo / Pistas + Scrap Pile", Default = true, Callback = function(v) Config.PhaseRoads = v end })
+Tabs.Principal:AddToggle("FaseComerV81", { Title = "🌅 Fase 1: Comer zanahorias (20s en SE)", Default = true, Callback = function(v) Config.PhaseEat = v end })
+Tabs.Principal:AddToggle("FaseGasV81",   { Title = "⛽ Fase 2: Gasolina (máx 2, <8 zombies)", Default = true, Callback = function(v) Config.PhaseFuel = v end })
+Tabs.Principal:AddToggle("FaseMilV81",   { Title = "🎯 Fase 3: Usar Bolitas Grabadas (Opcional)", Default = false, Callback = function(v) Config.PhaseMilitary = v end })
+Tabs.Principal:AddToggle("FasePistaV81", { Title = "🚜 Fase 4: Auto-Pistas + Scrap Pile", Default = true, Callback = function(v) Config.PhaseRoads = v end })
 
--- Teletransporte
+Tabs.Principal:AddButton({ Title = "▶️ EJECUTAR RUTINA MAÑANA AHORA", Callback = function() task.spawn(runMorningRoutine) end })
+Tabs.Principal:AddButton({ Title = "🏠 VOLVER A ESQUINA SURESTE AHORA", Callback = function() returnToBase() end })
+
+-- Pestaña Grabador / JSON
+Tabs.Recorder:AddSection("Grabador Automático de Bolitas")
+Tabs.Recorder:AddToggle("AutoRecordToggle", {
+    Title = "🔴 Auto-Grabar Bolitas al Moverse",
+    Default = false,
+    Callback = function(v) Config.AutoRecord = v; State.LastRecordPos = nil end
+})
+Tabs.Recorder:AddSlider("StepDistSlider", {
+    Title = "Distancia entre Bolitas (Studs)",
+    Default = 30, Min = 15, Max = 70, Rounding = 0,
+    Callback = function(v) Config.StepDist = v end
+})
+Tabs.Recorder:AddButton({
+    Title = "+ Agregar Bolita Aquí (Manual)",
+    Callback = function()
+        local _, root = getCharacterParts()
+        if root then
+            table.insert(State.MilWaypoints, root.Position)
+            createBall(root.Position, #State.MilWaypoints)
+            Fluent:Notify({ Title = "Bolita Guardada", Content = "Total: " .. #State.MilWaypoints, Duration = 1.5 })
+        end
+    end
+})
+Tabs.Recorder:AddButton({
+    Title = "🗑️ Borrar Todas las Bolitas",
+    Callback = function()
+        table.clear(State.MilWaypoints); redrawBalls(); State.LastRecordPos = nil
+        Fluent:Notify({ Title = "Borrado", Content = "Ruta de bolitas vacía.", Duration = 2 })
+    end
+})
+Tabs.Recorder:AddToggle("ShowMarkersToggle", {
+    Title = "Mostrar Bolitas Amarillas",
+    Default = true,
+    Callback = function(v)
+        Config.ShowMarkers = v
+        for _, m in ipairs(State.MilInstances) do if m and m.Parent then m.Transparency = v and 0 or 1 end end
+    end
+})
+
+Tabs.Recorder:AddSection("Importar / Exportar Ruta (JSON)")
+Tabs.Recorder:AddButton({
+    Title = "📋 EXPORTAR BOLITAS (Copiar JSON)",
+    Callback = function()
+        if #State.MilWaypoints == 0 then
+            Fluent:Notify({ Title = "Sin Puntos", Content = "No hay bolitas para exportar.", Duration = 2 }); return
+        end
+        local clean = {}
+        for _, v in ipairs(State.MilWaypoints) do
+            table.insert(clean, { math.floor(v.X * 10) / 10, math.floor(v.Y * 10) / 10, math.floor(v.Z * 10) / 10 })
+        end
+        local json = HttpService:JSONEncode(clean)
+        if setclipboard then setclipboard(json) elseif toclipboard then toclipboard(json) end
+        Fluent:Notify({ Title = "¡Copiado!", Content = #State.MilWaypoints .. " bolitas copiadas.", Duration = 3 })
+    end
+})
+local ImportInput = Tabs.Recorder:AddInput("ImportBoxV81", {
+    Title = "Pegar JSON de Ruta Aquí",
+    Default = "", Placeholder = "Pega aquí las coordenadas...",
+    Numeric = false, Finished = false, Callback = function() end
+})
+Tabs.Recorder:AddButton({
+    Title = "📥 CARGAR RUTA IMPORTADA",
+    Callback = function()
+        local txt = ImportInput.Value
+        if not txt or #txt < 5 then return end
+        local ok, decoded = pcall(function() return HttpService:JSONDecode(txt) end)
+        if ok and type(decoded) == "table" then
+            table.clear(State.MilWaypoints)
+            for _, pt in ipairs(decoded) do
+                table.insert(State.MilWaypoints, Vector3.new(pt[1], pt[2], pt[3]))
+            end
+            redrawBalls()
+            Fluent:Notify({ Title = "Ruta Cargada", Content = #State.MilWaypoints .. " bolitas cargadas.", Duration = 3 })
+        else
+            Fluent:Notify({ Title = "Error", Content = "JSON inválido.", Duration = 3 })
+        end
+    end
+})
+
+-- Pestaña Teletransporte
 Tabs.Transport:AddSection("Teletransporte ZHUB (Solo a tu Alcance)")
 Tabs.Transport:AddToggle("AutoSendToggle", { Title = "⚡ Activar Teletransporte a Base", Default = true, Callback = function(v) Config.AutoSendItems = v end })
 Tabs.Transport:AddSlider("ReachRadiusSlider", { Title = "Distancia de Alcance (Studs)", Default = 12, Min = 6, Max = 20, Rounding = 0, Callback = function(v) Config.MaxReachDistance = v end })
 Tabs.Transport:AddSlider("ItemsPerPulseSlider", { Title = "Objetos por Pulso", Default = 4, Min = 1, Max = 10, Rounding = 0, Callback = function(v) Config.ItemsPerPulse = v end })
-Tabs.Transport:AddSlider("SafeRadiusSlider", { Title = "Radio Seguro en Base (Studs)", Default = 45, Min = 20, Max = 100, Rounding = 0, Callback = function(v) Config.GeneratorSafeRadius = v end })
 Tabs.Transport:AddToggle("MoveScrapToggle", { Title = "🔩 Mover Chatarra / Scrap / Metal", Default = true, Callback = function(v) Config.MoveScrapAndMetal = v end })
 Tabs.Transport:AddToggle("MoveFuelToggle",  { Title = "⛽ Mover Galones de Gasolina", Default = true, Callback = function(v) Config.MoveFuelCans = v end })
 
--- Auto-Pistas
+-- Pestaña Auto-Pistas
 Tabs.RoadFarm:AddSection("Conducción Automática")
 AutoFarmToggle = Tabs.RoadFarm:AddToggle("AutoFarmToggle", {
     Title = "🚜 Activar Auto-Atropello en Pistas",
     Default = false,
-    Callback = function(v)
-        Config.AutoFarmRoads = v
-        if not v then applyBrake(0.7) end
-    end
+    Callback = function(v) Config.AutoFarmRoads = v; if not v then applyBrake(0.7) end end
 })
 Tabs.RoadFarm:AddSlider("CarSpeedSlider", { Title = "Velocidad del Auto", Default = 115, Min = 60, Max = 180, Rounding = 0, Callback = function(v) Config.VehicleSpeed = v end })
 
--- Auto-Comer
-Tabs.AutoEat:AddSection("Auto-Comer")
-Tabs.AutoEat:AddToggle("AutoEatToggle", { Title = "🥕 Activar Auto-Comer en Suelo", Default = true, Callback = function(v) Config.AutoEatEnabled = v end })
-
--- Auto-Gasolina
+-- Pestaña Auto-Gasolina
 Tabs.Fuel:AddSection("Auto-Gasolina")
-Tabs.Fuel:AddToggle("AutoRefuelToggle", { Title = "⛽ Recarga Automática en Gasolinera", Default = true, Callback = function(v) Config.AutoRefuelEnabled = v end })
+Tabs.Fuel:AddToggle("AutoRefuelToggle", { Title = "⛽ Recarga Automática (máx 2 galones)", Default = true, Callback = function(v) Config.AutoRefuelEnabled = v end })
 Tabs.Fuel:AddButton({
-    Title = "⛽ Acoplar Galón Cercano Ahora",
+    Title = "⛽ Echar hasta 2 Galones Cercanos Ahora",
     Callback = function()
-        local ok = refuelTruckFromNearbyCan()
-        Fluent:Notify({ Title = "Gasolina", Content = ok and "Galón acoplado al tanque." or "Sin galones cerca.", Duration = 2 })
-    end
-})
-
--- Rutina & Bolitas
-Tabs.Rutina:AddButton({ Title = "▶️ EJECUTAR RUTINA MAÑANA AHORA", Callback = function() task.spawn(runMorningRoutine) end })
-Tabs.Rutina:AddButton({ Title = "🏠 VOLVER A BASE AHORA", Callback = function() returnToBase() end })
-Tabs.Rutina:AddSection("Bolitas Militar")
-Tabs.Rutina:AddButton({
-    Title = "+ Agregar bolita aquí",
-    Callback = function()
-        local _, root = getCharacterParts()
-        if root then
-            table.insert(WaypointsMil, root.Position)
-            createBall(root.Position, #WaypointsMil)
-        end
-    end
-})
-Tabs.Rutina:AddToggle("EditarBolitasToggle", { Title = "✏️ Editar bolitas (arrastrar)", Default = false, Callback = function(v) EditBalls = v; DragBall = nil end })
-Tabs.Rutina:AddToggle("MostrarBolitasToggle", {
-    Title = "Mostrar bolitas",
-    Default = true,
-    Callback = function(v)
-        ShowBalls = v
-        for _, m in ipairs(WaypointInst) do if m and m.Parent then m.Transparency = v and 0 or 1 end end
-    end
-})
-Tabs.Rutina:AddButton({ Title = "Borrar bolitas", Callback = function() table.clear(WaypointsMil); redrawBalls() end })
-Tabs.Rutina:AddButton({
-    Title = "📋 Exportar bolitas (copiar)",
-    Callback = function()
-        local out = {}
-        for _, p in ipairs(WaypointsMil) do table.insert(out, {p.X, p.Y, p.Z}) end
-        local txt = HttpService:JSONEncode(out)
-        if setclipboard then setclipboard(txt) elseif toclipboard then toclipboard(txt) end
+        local n = refuelTruckUpToMaxCans(Config.MaxFuelCansToUse)
+        Fluent:Notify({ Title = "Gasolina", Content = n .. " galones aplicados al tanque.", Duration = 2 })
     end
 })
 
@@ -1464,9 +1492,7 @@ MenuBtn.Size = UDim2.new(0, 48, 0, 48)
 MenuBtn.Position = UDim2.new(0.04, 0, 0.72, 0)
 MenuBtn.BackgroundColor3 = Color3.fromRGB(30, 35, 48)
 MenuBtn.Image = "rbxassetid://10723415903"
-MenuBtn.Active = true
-MenuBtn.Draggable = true
-MenuBtn.Parent = FloatGui
+MenuBtn.Active = true; MenuBtn.Draggable = true; MenuBtn.Parent = FloatGui
 Instance.new("UICorner", MenuBtn).CornerRadius = UDim.new(1, 0)
 
 local isMenuVisible = true
@@ -1481,11 +1507,8 @@ DriveBtn.Position = UDim2.new(0.04, 0, 0.45, 0)
 DriveBtn.BackgroundColor3 = Color3.fromRGB(160, 30, 40)
 DriveBtn.Text = "🚜\nOFF"
 DriveBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-DriveBtn.TextSize = 11
-DriveBtn.Font = Enum.Font.GothamBold
-DriveBtn.Active = true
-DriveBtn.Draggable = true
-DriveBtn.Parent = FloatGui
+DriveBtn.TextSize = 11; DriveBtn.Font = Enum.Font.GothamBold
+DriveBtn.Active = true; DriveBtn.Draggable = true; DriveBtn.Parent = FloatGui
 Instance.new("UICorner", DriveBtn).CornerRadius = UDim.new(1, 0)
 
 DriveBtn.MouseButton1Click:Connect(function()
@@ -1507,28 +1530,22 @@ task.spawn(function()
     while isAlive() do
         task.wait(0.6)
         cycles = cycles + 1
-        if cycles % 180 == 0 then
-            registerGasStations(true)
-            State.HudLabels = nil
-        end
+        if cycles % 180 == 0 then registerGasStations(true); State.HudLabels = nil end
 
         local _, root, hum = getCharacterParts()
         local repStr = State.IsRepairing and " | 🔧 Reparando" or ""
         local vel = (root and Vector3.new(root.AssemblyLinearVelocity.X, 0, root.AssemblyLinearVelocity.Z).Magnitude) or 0
         local liveText = State.PhaseText .. repStr
         if Config.Master and Config.AutoFarmRoads then
-            liveText = string.format("🚜 En pistas (%.0f st/s)%s", vel, repStr)
+            liveText = string.format("🚜 En pistas (%.0f st/s)%s | Bolitas: %d", vel, repStr, #State.MilWaypoints)
         end
         pcall(function() StatusParagraph:SetDesc(liveText) end)
 
         if Config.Master and not State.Emergency then
             local nightNow = isNight()
-            if wasNight and not nightNow then
-                task.spawn(runMorningRoutine)
-            end
+            if wasNight and not nightNow then task.spawn(runMorningRoutine) end
             wasNight = nightNow
 
-            -- Gasolinera al pasar a <= 40 studs
             if Config.PhaseFuel and Config.AutoRefuelEnabled and root and hum and hum.SeatPart and not State.IsRefueling and not State.ReturningBase and not State.RoutineBusy then
                 for _, entry in ipairs(State.Pumps) do
                     if entry.prompt.Enabled then
@@ -1542,10 +1559,9 @@ task.spawn(function()
                 end
             end
 
-            -- Volver antes de la noche
             if not nightNow and not State.ReturningBase and root then
                 local secs = secondsToNight()
-                local distBase = flatDist(root.Position, BASE_CENTER)
+                local distBase = flatDist(root.Position, SE_CORNER)
                 local estReturn = distBase / math.max(Config.VehicleSpeed * 0.65, 1) + 10
                 if secs and distBase > 80 and secs <= math.max(Config.SecondsBeforeNight, estReturn) then
                     returnToBase()
@@ -1556,4 +1572,4 @@ task.spawn(function()
 end)
 
 Window:SelectTab(1)
-addLog("Spider V8 cargado en modo APAGADO (listo para activar en Principal)")
+addLog("Spider V8.1 cargado en modo APAGADO (esquina SE: 40, 3, 40)")
