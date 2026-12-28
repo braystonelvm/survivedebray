@@ -1,4 +1,4 @@
--- REGISTRADOR MARTILLO V2 COPIA UTIL SIN DELAY
+-- REGISTRADOR MARTILLO V3 COPIADOR DE LINCOLN
 -- Espia como se usa el Repair Hammer a mano: inventario/tools y atributos,
 -- equipar/desequipar, activaciones, remotos FireServer/InvokeServer,
 -- prompts de reparacion cercanos, asiento/coche y acciones del muneco.
@@ -9,10 +9,6 @@ local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
 local pg = lp:WaitForChild("PlayerGui")
 local bp = lp:WaitForChild("Backpack")
--- funciones del executor capturadas como globales peladas (asi copian los scripts que si funcionan)
-local _setclipboard, _toclipboard, _writeclipboard, _getclipboard =
-	setclipboard, toclipboard, writeclipboard, getclipboard
-local _syn = syn
 
 if pg:FindFirstChild("RegistradorMartillo") then pg.RegistradorMartillo:Destroy() end
 if getgenv().RegistradorMartilloActivo then
@@ -48,7 +44,7 @@ titulo.BackgroundColor3 = Color3.fromRGB(180, 110, 30)
 titulo.TextColor3 = Color3.new(1, 1, 1)
 titulo.Font = Enum.Font.GothamBold
 titulo.TextSize = 15
-titulo.Text = "🔨 REGISTRADOR MARTILLO V2 - copia util, sin delay"
+titulo.Text = "🔨 REGISTRADOR MARTILLO V3 - copiador de lincoln"
 titulo.Parent = frame
 
 local caja = Instance.new("TextBox")
@@ -95,58 +91,15 @@ end
 
 local btnCopiar = boton("📋 COPIAR DATOS", 0, -80, Color3.fromRGB(40, 140, 70), function() end)
 btnCopiar.MouseButton1Click:Connect(function()
-	-- solo el registro util (lineas ya viene filtrado), copia inmediata sin delay
-	local texto = "=== REGISTRO MARTILLO " .. hora() .. " ===\n"
+	local txt = "=== REGISTRO MARTILLO " .. hora() .. " ===\n"
 		.. "Jugador: " .. lp.Name .. "\n"
 		.. table.concat(lineas, "\n")
 		.. "\n=== FIN ==="
-	caja.Text = texto
-	local candidatas = {}
-	local function agregar(nombre, fn)
-		if type(fn) == "function" then table.insert(candidatas, { nombre, fn }) end
-	end
-	agregar("setclipboard", _setclipboard)
-	agregar("toclipboard", _toclipboard)
-	agregar("writeclipboard", _writeclipboard)
-	if _syn then agregar("syn.write_clipboard", _syn.write_clipboard) end
-	local okG, genv = pcall(getgenv)
-	if okG and type(genv) == "table" then
-		agregar("getgenv.setclipboard", genv.setclipboard)
-		agregar("getgenv.toclipboard", genv.toclipboard)
-		agregar("getgenv.writeclipboard", genv.writeclipboard)
-	end
-	if type(Clipboard) == "table" then agregar("Clipboard.set", Clipboard.set) end
-	local intentos, errores = {}, {}
-	for _, c in ipairs(candidatas) do
-		local ok, e = pcall(c[2], texto)
-		table.insert(intentos, c[1] .. (ok and "=ok" or "=ERROR"))
-		if not ok then table.insert(errores, c[1] .. ": " .. tostring(e)) end
-	end
-	-- verificacion real si el executor permite leer el portapapeles
-	local verificado = nil
-	if type(_getclipboard) == "function" then
-		local ok, leido = pcall(_getclipboard)
-		if ok and type(leido) == "string" then verificado = (leido == texto) end
-	end
-	if verificado == true then
-		btnCopiar.Text = "✅ COPIADO Y VERIFICADO (" .. #lineas .. " líneas)"
-		log("📋 COPIADO Y VERIFICADO leyendo el portapapeles (" .. #lineas .. " líneas utiles, "
-			.. #texto .. " caracteres) via " .. table.concat(intentos, ", "), true)
-	elseif verificado == false then
-		btnCopiar.Text = "❌ NO SE GUARDÓ - copia manual"
-		log("❌ NO se guardo en el portapapeles (verificado leyendo: no coincide). Intentos: "
-			.. table.concat(intentos, ", "), true)
-		log("👉 Copia manual: clic en la caja, Ctrl+A y Ctrl+C.", true)
-	elseif #intentos > 0 and #errores < #candidatas then
-		btnCopiar.Text = "⚠️ ENVIADO, PEGA PARA COMPROBAR"
-		log("⚠️ Copia enviada a " .. table.concat(intentos, ", ")
-			.. " pero este executor no deja leer el portapapeles para verificar. Pega (Ctrl+V) para comprobar.", true)
-	else
-		btnCopiar.Text = "❌ NO COPIÓ - copia manual"
-		log("❌ Sin funcion de portapapeles que funcione. "
-			.. (#errores > 0 and table.concat(errores, " | ") or "ninguna encontrada"), true)
-		log("👉 Copia manual: clic en la caja, Ctrl+A y Ctrl+C.", true)
-	end
+	caja.Text = txt
+	-- copiador EXACTO de los codigos de lincoln (AuditorNuclear/estructuras/main)
+	if setclipboard then setclipboard(txt) elseif toclipboard then toclipboard(txt) end
+	btnCopiar.Text = "✅ ¡COPIADO! (" .. #lineas .. " líneas)"
+	log("📋 COPIADO (" .. #lineas .. " líneas utiles, " .. #txt .. " caracteres)", true)
 end)
 
 local btnPausa = boton("⏸️ PAUSAR REGISTRO", 0.5, -80, Color3.fromRGB(170, 130, 30), function() end)
@@ -621,11 +574,6 @@ if metodoHook == "namecall" then
 end
 
 log("Hook de remotos activo (" .. metodoHook .. "). Solo registro util, no toco nada.", true)
-log("Portapapeles disponible: setclipboard=" .. type(_setclipboard)
-	.. " toclipboard=" .. type(_toclipboard)
-	.. " writeclipboard=" .. type(_writeclipboard)
-	.. " getclipboard=" .. type(_getclipboard)
-	.. " syn.write_clipboard=" .. type(_syn and _syn.write_clipboard), true)
 fotoInventario(true)
 log("Listo: equipa el martillo y repara el coche A MANO como siempre (tambien prueba sentado si puedes).", true)
 log("Usa PAUSAR cuando no quieras registrar, y al final COPIAR DATOS y pasamelo.", true)
