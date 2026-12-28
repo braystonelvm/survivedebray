@@ -1,4 +1,4 @@
--- REGISTRADOR MARTILLO V1
+-- REGISTRADOR MARTILLO V2 COPIA UTIL SIN DELAY
 -- Espia como se usa el Repair Hammer a mano: inventario/tools y atributos,
 -- equipar/desequipar, activaciones, remotos FireServer/InvokeServer,
 -- prompts de reparacion cercanos, asiento/coche y acciones del muneco.
@@ -9,6 +9,10 @@ local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
 local pg = lp:WaitForChild("PlayerGui")
 local bp = lp:WaitForChild("Backpack")
+-- funciones del executor capturadas como globales peladas (asi copian los scripts que si funcionan)
+local _setclipboard, _toclipboard, _writeclipboard, _getclipboard =
+	setclipboard, toclipboard, writeclipboard, getclipboard
+local _syn = syn
 
 if pg:FindFirstChild("RegistradorMartillo") then pg.RegistradorMartillo:Destroy() end
 if getgenv().RegistradorMartilloActivo then
@@ -44,7 +48,7 @@ titulo.BackgroundColor3 = Color3.fromRGB(180, 110, 30)
 titulo.TextColor3 = Color3.new(1, 1, 1)
 titulo.Font = Enum.Font.GothamBold
 titulo.TextSize = 15
-titulo.Text = "🔨 REGISTRADOR MARTILLO V1 - repara a mano como siempre"
+titulo.Text = "🔨 REGISTRADOR MARTILLO V2 - copia util, sin delay"
 titulo.Parent = frame
 
 local caja = Instance.new("TextBox")
@@ -62,27 +66,18 @@ caja.TextEditable = true -- seleccionable para copiar manual (Ctrl+A, Ctrl+C)
 caja.Text = ""
 caja.Parent = frame
 
+local animacionesFiltradas = 0
 local function log(msg, forzar)
 	if not getgenv().RegistradorMartilloActivo then return end
 	if pausado and not forzar then
 		eventosPausados = eventosPausados + 1
 		return
 	end
+	-- solo registro util: lo que entra aqui es lo que se copia, nada mas
 	table.insert(lineas, "[" .. hora() .. "] " .. msg)
 	if #lineas > 3000 then table.remove(lineas, 1) end
-	cajaSucia = true
+	caja.Text = table.concat(lineas, "\n") -- inmediato, sin delay
 end
-
--- refresco de la caja por lotes para no dar lag con remotos seguidos
-task.spawn(function()
-	while getgenv().RegistradorMartilloActivo do
-		if cajaSucia then
-			cajaSucia = false
-			caja.Text = table.concat(lineas, "\n")
-		end
-		task.wait(0.25)
-	end
-end)
 
 local function boton(texto, x, fila, color, fn)
 	local b = Instance.new("TextButton")
@@ -100,28 +95,58 @@ end
 
 local btnCopiar = boton("📋 COPIAR DATOS", 0, -80, Color3.fromRGB(40, 140, 70), function() end)
 btnCopiar.MouseButton1Click:Connect(function()
+	-- solo el registro util (lineas ya viene filtrado), copia inmediata sin delay
 	local texto = "=== REGISTRO MARTILLO " .. hora() .. " ===\n"
 		.. "Jugador: " .. lp.Name .. "\n"
 		.. table.concat(lineas, "\n")
-		.. "\n=== FIN, copia y pasame esto ==="
+		.. "\n=== FIN ==="
 	caja.Text = texto
-	local copio, como, err = false, nil, nil
-	for _, nombre in ipairs({ "setclipboard", "toclipboard", "writeclipboard" }) do
-		local fn = (getgenv and getgenv()[nombre]) or _G[nombre]
-		if type(fn) == "function" then
-			local ok, e = pcall(fn, texto)
-			if ok then copio, como = true, nombre break else err = tostring(e) end
-		end
+	local candidatas = {}
+	local function agregar(nombre, fn)
+		if type(fn) == "function" then table.insert(candidatas, { nombre, fn }) end
 	end
-	if copio then
-		btnCopiar.Text = "✅ COPIADO (" .. #lineas .. " líneas)"
-		log("📋 COPIADO con " .. como .. " (" .. #lineas .. " líneas, " .. #texto .. " caracteres)", true)
+	agregar("setclipboard", _setclipboard)
+	agregar("toclipboard", _toclipboard)
+	agregar("writeclipboard", _writeclipboard)
+	if _syn then agregar("syn.write_clipboard", _syn.write_clipboard) end
+	local okG, genv = pcall(getgenv)
+	if okG and type(genv) == "table" then
+		agregar("getgenv.setclipboard", genv.setclipboard)
+		agregar("getgenv.toclipboard", genv.toclipboard)
+		agregar("getgenv.writeclipboard", genv.writeclipboard)
+	end
+	if type(Clipboard) == "table" then agregar("Clipboard.set", Clipboard.set) end
+	local intentos, errores = {}, {}
+	for _, c in ipairs(candidatas) do
+		local ok, e = pcall(c[2], texto)
+		table.insert(intentos, c[1] .. (ok and "=ok" or "=ERROR"))
+		if not ok then table.insert(errores, c[1] .. ": " .. tostring(e)) end
+	end
+	-- verificacion real si el executor permite leer el portapapeles
+	local verificado = nil
+	if type(_getclipboard) == "function" then
+		local ok, leido = pcall(_getclipboard)
+		if ok and type(leido) == "string" then verificado = (leido == texto) end
+	end
+	if verificado == true then
+		btnCopiar.Text = "✅ COPIADO Y VERIFICADO (" .. #lineas .. " líneas)"
+		log("📋 COPIADO Y VERIFICADO leyendo el portapapeles (" .. #lineas .. " líneas utiles, "
+			.. #texto .. " caracteres) via " .. table.concat(intentos, ", "), true)
+	elseif verificado == false then
+		btnCopiar.Text = "❌ NO SE GUARDÓ - copia manual"
+		log("❌ NO se guardo en el portapapeles (verificado leyendo: no coincide). Intentos: "
+			.. table.concat(intentos, ", "), true)
+		log("👉 Copia manual: clic en la caja, Ctrl+A y Ctrl+C.", true)
+	elseif #intentos > 0 and #errores < #candidatas then
+		btnCopiar.Text = "⚠️ ENVIADO, PEGA PARA COMPROBAR"
+		log("⚠️ Copia enviada a " .. table.concat(intentos, ", ")
+			.. " pero este executor no deja leer el portapapeles para verificar. Pega (Ctrl+V) para comprobar.", true)
 	else
 		btnCopiar.Text = "❌ NO COPIÓ - copia manual"
-		log("❌ No se pudo copiar al portapapeles" .. (err and (": " .. err) or " (sin función de portapapeles)"), true)
-		log("👉 Copia manual: clic en la caja, Ctrl+A y Ctrl+C. El log completo ya está en la caja.", true)
+		log("❌ Sin funcion de portapapeles que funcione. "
+			.. (#errores > 0 and table.concat(errores, " | ") or "ninguna encontrada"), true)
+		log("👉 Copia manual: clic en la caja, Ctrl+A y Ctrl+C.", true)
 	end
-	task.delay(3, function() btnCopiar.Text = "📋 COPIAR DATOS" end)
 end)
 
 local btnPausa = boton("⏸️ PAUSAR REGISTRO", 0.5, -80, Color3.fromRGB(170, 130, 30), function() end)
@@ -270,34 +295,48 @@ end
 
 local function fotoInventario(forzar)
 	log("===== FOTO INVENTARIO =====", forzar)
-	local ch = lp.Character
-	log("Personaje: " .. tostring(ch and ch.Name) .. " pos=" .. (raiz() and posTexto(raiz()) or "?"), forzar)
-	local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-	if hum then
-		log("Humanoid: vida=" .. math.floor(hum.Health) .. "/" .. math.floor(hum.MaxHealth)
-			.. " Sit=" .. tostring(hum.Sit)
-			.. " SeatPart=" .. tostring(hum.SeatPart and hum.SeatPart:GetFullName()), forzar)
-	end
-	local enMochila, enMano = 0, 0
-	for _, inst in ipairs(bp:GetChildren()) do
-		if inst:IsA("Tool") then
-			enMochila = enMochila + 1
-			vigilarTool(inst)
-			describirTool(inst, "Backpack", forzar)
-		else
-			log("🎒 En Backpack (no tool): " .. inst.ClassName .. " '" .. inst.Name .. "'", forzar)
+	local okFoto, errFoto = pcall(function()
+		local ch = lp.Character
+		log("Personaje: " .. tostring(ch and ch.Name) .. " pos=" .. (raiz() and posTexto(raiz()) or "?"), forzar)
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hum then
+			log("Humanoid: vida=" .. math.floor(hum.Health) .. "/" .. math.floor(hum.MaxHealth)
+				.. " Sit=" .. tostring(hum.Sit)
+				.. " SeatPart=" .. tostring(hum.SeatPart and hum.SeatPart:GetFullName()), forzar)
 		end
-	end
-	if ch then
-		for _, inst in ipairs(ch:GetChildren()) do
-			if inst:IsA("Tool") then
-				enMano = enMano + 1
-				vigilarTool(inst)
-				describirTool(inst, "MANO/personaje", forzar)
+		-- mochila fresca cada vez (la vieja puede quedar reemplazada al respawnear)
+		local mochila = lp:FindFirstChild("Backpack") or bp
+		local contenedores = { { mochila, "Backpack" }, { ch, "MANO/personaje" },
+			{ lp:FindFirstChild("StarterGear"), "StarterGear" } }
+		local totalTools = 0
+		for _, par in ipairs(contenedores) do
+			local cont, donde = par[1], par[2]
+			if not cont then
+				log("Contenedor " .. donde .. ": no existe", forzar)
+			else
+				local hijos = cont:GetChildren()
+				log("Contenedor " .. donde .. " (" .. cont:GetFullName() .. "): " .. #hijos .. " hijos", forzar)
+				for _, inst in ipairs(hijos) do
+					if inst:IsA("Tool") then
+						totalTools = totalTools + 1
+						local okT, errT = pcall(function()
+							vigilarTool(inst)
+							describirTool(inst, donde, forzar)
+						end)
+						if not okT then
+							log("⚠️ Error describiendo tool '" .. inst.Name .. "': " .. tostring(errT), forzar)
+						end
+					elseif donde == "Backpack" then
+						log("🎒 En Backpack (no tool): " .. inst.ClassName .. " '" .. inst.Name .. "'", forzar)
+					end
+				end
 			end
 		end
+		log("Total tools encontradas: " .. totalTools, forzar)
+	end)
+	if not okFoto then
+		log("⚠️ ERROR en FOTO INVENTARIO: " .. tostring(errFoto), true)
 	end
-	log("Total tools: mochila=" .. enMochila .. " en mano=" .. enMano, forzar)
 	log("===== FIN FOTO =====", forzar)
 end
 
@@ -328,7 +367,10 @@ local function vigilarPersonaje(ch)
 	local hum = ch:WaitForChild("Humanoid", 5)
 	if not hum then return end
 	hum.StateChanged:Connect(function(viejo, nuevo)
-		log("🚶 Estado muneco: " .. tostring(viejo) .. " -> " .. tostring(nuevo))
+		local n = tostring(nuevo)
+		if n:find("Seated") or n:find("Dead") or n:find("Physics") or n:find("Ragdoll") then
+			log("🚶 Estado muneco: " .. tostring(viejo) .. " -> " .. n)
+		end
 	end)
 	hum.Seated:Connect(function(sentado, asiento)
 		log("💺 Seated=" .. tostring(sentado) .. " asiento=" .. tostring(asiento and asiento:GetFullName()))
@@ -344,9 +386,7 @@ local function vigilarPersonaje(ch)
 	hum:GetPropertyChangedSignal("SeatPart"):Connect(function()
 		log("💺 SeatPart ahora: " .. tostring(hum.SeatPart and hum.SeatPart:GetFullName()))
 	end)
-	hum.Jumping:Connect(function(activo)
-		if activo then log("🦘 Salto") end
-	end)
+	-- saltos no se registran: ruido, no aporta a la reparacion
 	local ultimaVida = hum.Health
 	hum.HealthChanged:Connect(function(vida)
 		if math.abs(vida - ultimaVida) >= 1 then
@@ -359,8 +399,15 @@ local function vigilarPersonaje(ch)
 	if animator then
 		animator.AnimationPlayed:Connect(function(track)
 			local anim = track.Animation
-			log("🎬 Animacion: '" .. tostring(anim and anim.Name) .. "' id="
-				.. tostring(anim and anim.AnimationId) .. " velocidad=" .. tostring(track.Speed))
+			local nombre = tostring(anim and anim.Name)
+			local bajo = nombre:lower()
+			-- solo animaciones utiles; caminar/idle/disparar se filtran (ruido)
+			if bajo:find("repair") or bajo:find("hammer") or bajo:find("martillo") or bajo:find("repar") then
+				log("🎬 Animacion util: '" .. nombre .. "' id="
+					.. tostring(anim and anim.AnimationId) .. " velocidad=" .. tostring(track.Speed))
+			else
+				animacionesFiltradas = animacionesFiltradas + 1
+			end
 		end)
 	end
 	ch.ChildAdded:Connect(function(inst)
@@ -542,10 +589,10 @@ local function resumirArgs(...)
 	return table.concat(partes, ", ")
 end
 
+local metodoHook = "namecall"
 local mt = getrawmetatable(game)
 local namecallOriginal = mt.__namecall
-setreadonly(mt, false)
-mt.__namecall = newcclosure(function(self, ...)
+local function alNamecall(self, ...)
 	local metodo = getnamecallmethod()
 	if getgenv().RegistradorMartilloActivo and not pausado
 		and (metodo == "FireServer" or metodo == "InvokeServer")
@@ -560,10 +607,25 @@ mt.__namecall = newcclosure(function(self, ...)
 		eventosPausados = eventosPausados + 1
 	end
 	return namecallOriginal(self, ...)
-end)
-setreadonly(mt, true)
+end
+if type(hookmetamethod) == "function" then
+	local okH = pcall(function()
+		namecallOriginal = hookmetamethod(game, "__namecall", newcclosure(alNamecall))
+	end)
+	if okH then metodoHook = "hookmetamethod" end
+end
+if metodoHook == "namecall" then
+	setreadonly(mt, false)
+	mt.__namecall = newcclosure(alNamecall)
+	setreadonly(mt, true)
+end
 
-log("Hook de remotos activo. Solo registro, no toco nada.", true)
+log("Hook de remotos activo (" .. metodoHook .. "). Solo registro util, no toco nada.", true)
+log("Portapapeles disponible: setclipboard=" .. type(_setclipboard)
+	.. " toclipboard=" .. type(_toclipboard)
+	.. " writeclipboard=" .. type(_writeclipboard)
+	.. " getclipboard=" .. type(_getclipboard)
+	.. " syn.write_clipboard=" .. type(_syn and _syn.write_clipboard), true)
 fotoInventario(true)
 log("Listo: equipa el martillo y repara el coche A MANO como siempre (tambien prueba sentado si puedes).", true)
 log("Usa PAUSAR cuando no quieras registrar, y al final COPIAR DATOS y pasamelo.", true)
