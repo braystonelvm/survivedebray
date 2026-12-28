@@ -1,373 +1,292 @@
--- COSECHADOR DE ZANAHORIAS V3 DRAG+MANO
--- Despega/levanta las Carrot de parcela (OnShelf=true) dentro del radio
--- y las bota hacia un lado (offset lateral 8 studs, arriba 3). Una por una.
+-- ==============================================================================
+-- AUTO-DRAG SIMPLE: EMPUJAR / BOTAR ZANAHORIAS (UNA POR UNA)
+-- ==============================================================================
+
 local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
-local pg = lp:WaitForChild("PlayerGui")
 
-if pg:FindFirstChild("CosechadorZanahorias") then pg.CosechadorZanahorias:Destroy() end
-
-local radio = 60
-local cosechando = false
-local lineas = {}
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "CosechadorZanahorias"
-gui.ResetOnSpawn = false
-gui.Parent = pg
-
-local frame = Instance.new("Frame")
-frame.Size = UDim2.new(0, 520, 0, 496)
-frame.Position = UDim2.new(0, 20, 0, 80)
-frame.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
-frame.BorderSizePixel = 0
-frame.Active = true
-frame.Draggable = true
-frame.Parent = gui
-
-local titulo = Instance.new("TextLabel")
-titulo.Size = UDim2.new(1, 0, 0, 30)
-titulo.BackgroundColor3 = Color3.fromRGB(200, 100, 20)
-titulo.TextColor3 = Color3.new(1, 1, 1)
-titulo.Font = Enum.Font.GothamBold
-titulo.TextSize = 15
-titulo.Text = "🥕 COSECHADOR DE ZANAHORIAS V3 DRAG+MANO"
-titulo.Parent = frame
-
-local caja = Instance.new("TextBox")
-caja.Size = UDim2.new(1, -16, 1, -228)
-caja.Position = UDim2.new(0, 8, 0, 38)
-caja.BackgroundColor3 = Color3.fromRGB(15, 15, 22)
-caja.TextColor3 = Color3.fromRGB(220, 220, 220)
-caja.Font = Enum.Font.Code
-caja.TextSize = 12
-caja.TextXAlignment = Enum.TextXAlignment.Left
-caja.TextYAlignment = Enum.TextYAlignment.Top
-caja.MultiLine = true
-caja.ClearTextOnFocus = false
-caja.Text = "Listo. Pulsa COSECHAR cerca de las parcelas."
-caja.Parent = frame
-
-local function log(m)
-	table.insert(lineas, os.date("%H:%M:%S") .. " " .. m)
-	if #lineas > 300 then table.remove(lineas, 1) end
-	caja.Text = table.concat(lineas, "\n")
+getgenv().CarrotPusherGen = (getgenv().CarrotPusherGen or 0) + 1
+local MY_GEN = getgenv().CarrotPusherGen
+local function isAlive()
+    return getgenv().CarrotPusherGen == MY_GEN
 end
 
-local function boton(texto, pos, size, color, fn)
-	local b = Instance.new("TextButton")
-	b.Size = size
-	b.Position = pos
-	b.BackgroundColor3 = color
-	b.TextColor3 = Color3.new(1, 1, 1)
-	b.Font = Enum.Font.GothamBold
-	b.TextSize = 14
-	b.Text = texto
-	b.BorderSizePixel = 0
-	b.Parent = frame
-	b.MouseButton1Click:Connect(fn)
-	return b
+local Config = {
+    Active = false,          -- Empieza apagado
+    ScanRadius = 15,         -- Radio alrededor de tu personaje (studs)
+    LiftHeight = 3.2,        -- Altura a la que la levanta antes de soltarla/empujarla
+    PushForce = 28,          -- Fuerza hacia afuera para botarla lejos de ti
+    DelayPerCarrot = 0.22,   -- Pausa entre una zanahoria y la siguiente
+    IgnoreCooldown = 2.0     -- Segundos antes de volver a tocar la misma zanahoria
+}
+
+local State = {
+    PushedCount = 0,
+    RecentlyPushed = {}
+}
+
+local function getRoot()
+    local char = lp.Character
+    return char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Torso"))
 end
 
-local btnRadio = boton("RADIO: 60", UDim2.new(0, 8, 1, -184), UDim2.new(0.34, -8, 0, 34), Color3.fromRGB(60, 60, 80), function() end)
-boton("➖", UDim2.new(0.34, 4, 1, -184), UDim2.new(0.16, -8, 0, 34), Color3.fromRGB(90, 60, 60), function()
-	radio = math.max(10, radio - 10)
-	btnRadio.Text = "RADIO: " .. radio
-	log("Radio: " .. radio)
-end)
-boton("➕", UDim2.new(0.5, 4, 1, -184), UDim2.new(0.16, -8, 0, 34), Color3.fromRGB(60, 90, 60), function()
-	radio = math.min(300, radio + 10)
-	btnRadio.Text = "RADIO: " .. radio
-	log("Radio: " .. radio)
-end)
-boton("COPIAR DATOS", UDim2.new(0.66, 4, 1, -184), UDim2.new(0.34, -12, 0, 34), Color3.fromRGB(40, 90, 160), function()
-	if setclipboard then
-		setclipboard("=== COSECHA ZANAHORIAS ===\n" .. table.concat(lineas, "\n") .. "\n=== FIN, copia y pasame esto ===")
-		log("Datos copiados al portapapeles.")
-	else
-		log("Sin setclipboard en este ejecutor.")
-	end
-end)
-
-local function rootPos()
-	local ch = lp.Character
-	local r = ch and ch:FindFirstChild("HumanoidRootPart")
-	return r and r.Position or Vector3.new(0, 0, 0)
+local function isCarrot(item)
+    if not item or not item.Parent then return false end
+    local n = item.Name:lower()
+    local itemType = tostring(item:GetAttribute("ItemType") or ""):lower()
+    if not (n:find("carrot", 1, true) or itemType == "food") then
+        return false
+    end
+    -- Verificar que tenga DragDetector / ItemDrag activo
+    local drag = item:FindFirstChild("ItemDrag", true) or item:FindFirstChildWhichIsA("DragDetector", true)
+    return drag ~= nil
 end
 
-local function cosechar()
-	if cosechando then return end
-	cosechando = true
-	task.spawn(function()
-		local miPos = rootPos()
-		local di = workspace:FindFirstChild("DroppedItems")
-		local lista = {}
-		if di then
-			for _, inst in ipairs(di:GetChildren()) do
-				if inst.Name == "Carrot" and inst:GetAttribute("OnShelf") == true then
-					local ok, piv = pcall(function() return inst:GetPivot() end)
-					if ok then
-						local dist = (piv.Position - miPos).Magnitude
-						if dist <= radio then
-							table.insert(lista, {inst = inst, pos = piv.Position, dist = dist})
-						end
-					end
-				end
-			end
-		end
-		table.sort(lista, function(a, b) return a.dist < b.dist end)
-		log(string.format("Cosecha: %d zanahorias de parcela en radio %d", #lista, radio))
-		local n = 0
-		for i, item in ipairs(lista) do
-			if not cosechando then
-				log("Detenido por el usuario en " .. n .. "/" .. #lista)
-				break
-			end
-			local inst = item.inst
-			if inst.Parent then
-				local ok, err = pcall(function()
-					for _, d in ipairs(inst:GetDescendants()) do
-						if d:IsA("BasePart") then
-							d.Anchored = false
-							d.AssemblyLinearVelocity = Vector3.zero
-							d.AssemblyAngularVelocity = Vector3.zero
-						end
-					end
-					local destino = item.pos + Vector3.new(8, 3, 0)
-					inst:PivotTo(CFrame.new(destino))
-					for _, d in ipairs(inst:GetDescendants()) do
-						if d:IsA("BasePart") then
-							d.AssemblyLinearVelocity = Vector3.zero
-							d.AssemblyAngularVelocity = Vector3.zero
-						end
-					end
-				end)
-				if ok then
-					n = n + 1
-					log(string.format("#%d cosechada dist=%d pos=%.1f,%.1f,%.1f -> +8 lado, +3 arriba", i, math.floor(item.dist), item.pos.X, item.pos.Y, item.pos.Z))
-				else
-					log("#" .. i .. " ERROR: " .. tostring(err))
-				end
-			else
-				log("#" .. i .. " ya no existe, salto")
-			end
-			task.wait(0.15)
-		end
-		log(string.format("FIN cosecha: %d/%d zanahorias despegadas", n, #lista))
-		cosechando = false
-	end)
+local function getMainPart(item)
+    if item:IsA("BasePart") then return item end
+    return item.PrimaryPart or item:FindFirstChild("MainPart") or item:FindFirstChildWhichIsA("BasePart")
 end
 
-boton("🥕 COSECHAR", UDim2.new(0, 8, 1, -142), UDim2.new(0.5, -12, 0, 38), Color3.fromRGB(40, 140, 60), cosechar)
-boton("🛑 DETENER", UDim2.new(0.5, 4, 1, -142), UDim2.new(0.5, -12, 0, 38), Color3.fromRGB(160, 40, 40), function()
-	cosechando = false
-	log("Detener pedido.")
+local function findNearestCarrot(myPos)
+    local dropped = workspace:FindFirstChild("DroppedItems")
+    if not dropped then return nil, nil end
+
+    local now = tick()
+    local bestItem, bestPart = nil, nil
+    local shortest = Config.ScanRadius
+
+    for _, item in ipairs(dropped:GetChildren()) do
+        if not (State.RecentlyPushed[item] and now < State.RecentlyPushed[item]) then
+            if isCarrot(item) then
+                local part = getMainPart(item)
+                if part then
+                    local dist = (part.Position - myPos).Magnitude
+                    if dist <= shortest then
+                        shortest = dist
+                        bestItem = item
+                        bestPart = part
+                    end
+                end
+            end
+        end
+    end
+
+    return bestItem, bestPart
+end
+
+local function liftAndPushOneCarrot(item, part, myPos)
+    if not item or not item.Parent or not part or not part.Parent then return end
+
+    -- Dirección hacia afuera desde tu personaje
+    local outXZ = Vector3.new(part.Position.X - myPos.X, 0, part.Position.Z - myPos.Z)
+    local outDir = (outXZ.Magnitude > 0.2) and outXZ.Unit or Vector3.new(1, 0, 0)
+
+    -- 1. Desanclar todas sus partes
+    if item:IsA("Model") then
+        for _, p in ipairs(item:GetDescendants()) do
+            if p:IsA("BasePart") then p.Anchored = false end
+        end
+    else
+        part.Anchored = false
+    end
+
+    -- 2. Levantarla ligeramente
+    local liftPos = part.Position + Vector3.new(0, Config.LiftHeight, 0) + (outDir * 1.5)
+    if item:IsA("Model") then
+        item:PivotTo(CFrame.new(liftPos))
+    else
+        part.CFrame = CFrame.new(liftPos)
+    end
+
+    part.AssemblyAngularVelocity = Vector3.zero
+    task.wait(0.05)
+
+    -- 3. Soltarla aplicándole un empuje simple hacia afuera
+    if item.Parent and part.Parent then
+        part.AssemblyLinearVelocity = (outDir * Config.PushForce) + Vector3.new(0, 8, 0)
+        State.PushedCount = State.PushedCount + 1
+    end
+end
+
+-- Bucle principal (una por una)
+local UICountLabel = nil
+task.spawn(function()
+    while isAlive() do
+        if Config.Active then
+            local root = getRoot()
+            if root then
+                local item, part = findNearestCarrot(root.Position)
+                if item and part then
+                    State.RecentlyPushed[item] = tick() + Config.IgnoreCooldown
+                    liftAndPushOneCarrot(item, part, root.Position)
+                    if UICountLabel then
+                        UICountLabel.Text = string.format("Empujadas: %d | Radio: %d st | Fuerza: %d",
+                            State.PushedCount, Config.ScanRadius, Config.PushForce)
+                    end
+                    task.wait(Config.DelayPerCarrot)
+                else
+                    task.wait(0.15)
+                end
+            else
+                task.wait(0.25)
+            end
+        else
+            task.wait(0.2)
+        end
+    end
 end)
 
--- ===== METODO DRAGDETECTOR REAL =====
-local function cosecharDrag()
-	if cosechando then return end
-	cosechando = true
-	task.spawn(function()
-		local miPos = rootPos()
-		local di = workspace:FindFirstChild("DroppedItems")
-		local lista = {}
-		if di then
-			for _, inst in ipairs(di:GetChildren()) do
-				if inst.Name == "Carrot" and inst:GetAttribute("OnShelf") == true then
-					local ok, piv = pcall(function() return inst:GetPivot() end)
-					if ok then
-						local dist = (piv.Position - miPos).Magnitude
-						if dist <= radio then
-							table.insert(lista, {inst = inst, pos = piv.Position, dist = dist})
-						end
-					end
-				end
-			end
-		end
-		table.sort(lista, function(a, b) return a.dist < b.dist end)
-		log(string.format("DRAG: %d zanahorias de parcela en radio %d", #lista, radio))
-		local n = 0
-		for i, item in ipairs(lista) do
-			if not cosechando then
-				log("DRAG detenido en " .. n .. "/" .. #lista)
-				break
-			end
-			local inst = item.inst
-			if not inst.Parent then
-				log("#" .. i .. " DRAG ya no existe, salto")
-			else
-				local dd = inst:FindFirstChildWhichIsA("DragDetector", true)
-				if not dd then
-					local f = inst:FindFirstChild("DragDetector", true)
-					if f then dd = f end
-				end
-				local shelfAntes = inst:GetAttribute("OnShelf")
-				log(string.format("#%d DRAG inicio dist=%d pos=%.1f,%.1f,%.1f OnShelf=%s DragDetector=%s", i, math.floor(item.dist), item.pos.X, item.pos.Y, item.pos.Z, tostring(shelfAntes), dd and dd:GetFullName() or "NO"))
-				if dd then
-					pcall(function() log("  dd Enabled=" .. tostring(dd.Enabled) .. " MaxDragDistance=" .. tostring(dd.MaxDragDistance) .. " DragStyle=" .. tostring(dd.DragStyle)) end)
-				end
-				local ok, err = pcall(function()
-					for _, d in ipairs(inst:GetDescendants()) do
-						if d:IsA("BasePart") then d.Anchored = false end
-					end
-					-- DragStart
-					if dd and firesignal and dd.DragStart then
-						firesignal(dd.DragStart, lp)
-						log("  firesignal DragStart OK")
-					else
-						log("  sin firesignal/DragStart")
-					end
-					-- mover en pasos suaves hacia un lado + arriba, manteniendo el drag
-					local origen = inst:GetPivot()
-					local destino = item.pos + Vector3.new(8, 3, 0)
-					local pasos = 20
-					for paso = 1, pasos do
-						if not cosechando then break end
-						local t = paso / pasos
-						local pos = item.pos:Lerp(destino, t)
-						inst:PivotTo(CFrame.new(pos) * (origen - origen.Position))
-						if dd and firesignal and dd.DragContinue then
-							pcall(function() firesignal(dd.DragContinue, lp) end)
-						end
-						task.wait(0.03)
-					end
-					-- DragEnd
-					if dd and firesignal and dd.DragEnd then
-						firesignal(dd.DragEnd, lp)
-						log("  firesignal DragEnd OK")
-					end
-					for _, d in ipairs(inst:GetDescendants()) do
-						if d:IsA("BasePart") then
-							d.AssemblyLinearVelocity = Vector3.zero
-							d.AssemblyAngularVelocity = Vector3.zero
-						end
-					end
-				end)
-				if not ok then log("#" .. i .. " DRAG ERROR: " .. tostring(err)) end
-				task.wait(0.5)
-				if inst.Parent then
-					local shelfDespues = inst:GetAttribute("OnShelf")
-					local ok2, piv2 = pcall(function() return inst:GetPivot() end)
-					local desp = ok2 and (piv2.Position - item.pos).Magnitude or -1
-					local exito = (shelfDespues ~= true) or desp > 4
-					if exito then n = n + 1 end
-					log(string.format("#%d DRAG resultado: OnShelf %s -> %s | desplazamiento=%.1f | %s", i, tostring(shelfAntes), tostring(shelfDespues), desp, exito and "COSECHADA" or "SIN CAMBIO (servidor no acepto)"))
-				else
-					n = n + 1
-					log("#" .. i .. " DRAG resultado: desaparecio de DroppedItems (recogida?)")
-				end
-			end
-			task.wait(0.15)
-		end
-		log(string.format("FIN DRAG: %d/%d cosechadas de verdad", n, #lista))
-		cosechando = false
-	end)
+-- ==============================================================================
+-- INTERFAZ FLOTANTE SIMPLE (ON/OFF + RADIO + FUERZA)
+-- ==============================================================================
+RunService.RenderStepped:Connect(function()
+    if not isAlive() then return end
+    pcall(function() UserInputService.MouseIconEnabled = true end)
+end)
+
+local GuiParent = gethui and gethui() or (CoreGui:FindFirstChild("RobloxGui") or lp:WaitForChild("PlayerGui"))
+local old = GuiParent:FindFirstChild("CarrotPusherGui")
+if old then old:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "CarrotPusherGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = GuiParent
+
+local FloatBtn = Instance.new("TextButton")
+FloatBtn.Size = UDim2.new(0, 56, 0, 56)
+FloatBtn.Position = UDim2.new(0.04, 0, 0.55, 0)
+FloatBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
+FloatBtn.Text = "🥕\nOFF"
+FloatBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+FloatBtn.TextSize = 11
+FloatBtn.Font = Enum.Font.GothamBold
+FloatBtn.Active = true
+FloatBtn.Draggable = true
+FloatBtn.Parent = ScreenGui
+Instance.new("UICorner", FloatBtn).CornerRadius = UDim.new(1, 0)
+
+local Panel = Instance.new("Frame")
+Panel.Size = UDim2.new(0, 260, 0, 145)
+Panel.Position = UDim2.new(0.04, 66, 0.50, 0)
+Panel.BackgroundColor3 = Color3.fromRGB(18, 22, 30)
+Panel.Active = true
+Panel.Draggable = true
+Panel.Visible = true
+Panel.Parent = ScreenGui
+Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 10)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -12, 0, 26)
+Title.Position = UDim2.new(0, 8, 0, 4)
+Title.BackgroundTransparency = 1
+Title.Text = "🥕 AUTO-DRAG ZANAHORIAS"
+Title.TextColor3 = Color3.fromRGB(255, 175, 65)
+Title.TextSize = 11
+Title.Font = Enum.Font.GothamBold
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = Panel
+
+UICountLabel = Instance.new("TextLabel")
+UICountLabel.Size = UDim2.new(1, -16, 0, 20)
+UICountLabel.Position = UDim2.new(0, 8, 0, 30)
+UICountLabel.BackgroundTransparency = 1
+UICountLabel.Text = string.format("Empujadas: 0 | Radio: %d st | Fuerza: %d", Config.ScanRadius, Config.PushForce)
+UICountLabel.TextColor3 = Color3.fromRGB(210, 220, 235)
+UICountLabel.TextSize = 9
+UICountLabel.Font = Enum.Font.Code
+UICountLabel.TextXAlignment = Enum.TextXAlignment.Left
+UICountLabel.Parent = Panel
+
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Size = UDim2.new(1, -16, 0, 34)
+ToggleBtn.Position = UDim2.new(0, 8, 0, 56)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
+ToggleBtn.Text = "▶️ ENCENDER EMPUJE (OFF)"
+ToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+ToggleBtn.TextSize = 10
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.Parent = Panel
+Instance.new("UICorner", ToggleBtn).CornerRadius = UDim.new(0, 6)
+
+local function syncButtons()
+    if Config.Active then
+        FloatBtn.BackgroundColor3 = Color3.fromRGB(35, 155, 75)
+        FloatBtn.Text = "🥕\nON"
+        ToggleBtn.BackgroundColor3 = Color3.fromRGB(35, 155, 75)
+        ToggleBtn.Text = "⏹️ EMPUJANDO... (ON)"
+    else
+        FloatBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
+        FloatBtn.Text = "🥕\nOFF"
+        ToggleBtn.BackgroundColor3 = Color3.fromRGB(165, 45, 45)
+        ToggleBtn.Text = "▶️ ENCENDER EMPUJE (OFF)"
+    end
 end
 
-boton("✋ COSECHAR DRAG (DragDetector real)", UDim2.new(0, 8, 1, -94), UDim2.new(1, -16, 0, 38), Color3.fromRGB(180, 110, 20), cosecharDrag)
+ToggleBtn.MouseButton1Click:Connect(function()
+    Config.Active = not Config.Active
+    syncButtons()
+end)
 
--- ===== ACUMULAR EN MANO =====
-local acumulando = false
-local btnMano
-local function posMano()
-	local ch = lp.Character
-	if not ch then return rootPos() end
-	local mano = ch:FindFirstChild("RightHand") or ch:FindFirstChild("Right Arm") or ch:FindFirstChild("HumanoidRootPart")
-	if mano then return mano.Position + Vector3.new(0, 1, 0) end
-	return rootPos()
-end
-local function acumularEnMano()
-	if acumulando then
-		acumulando = false
-		log("ACUMULAR EN MANO: apagar pedido, soltando...")
-		return
-	end
-	if cosechando then log("Espera a que termine la cosecha actual."); return end
-	acumulando = true
-	if btnMano then btnMano.Text = "✋ ACUMULANDO EN MANO... (toca para soltar)" end
-	task.spawn(function()
-		local miPos = rootPos()
-		local di = workspace:FindFirstChild("DroppedItems")
-		local lista = {}
-		if di then
-			for _, inst in ipairs(di:GetChildren()) do
-				if inst.Name == "Carrot" and inst:GetAttribute("OnShelf") == true then
-					local ok, piv = pcall(function() return inst:GetPivot() end)
-					if ok and (piv.Position - miPos).Magnitude <= radio then
-						table.insert(lista, inst)
-					end
-				end
-			end
-		end
-		log(string.format("ACUMULAR EN MANO: %d zanahorias en radio %d, arrastrando todas a la mano sin soltar", #lista, radio))
-		-- DragStart en todas
-		for i, inst in ipairs(lista) do
-			pcall(function()
-				for _, d in ipairs(inst:GetDescendants()) do
-					if d:IsA("BasePart") then d.Anchored = false end
-				end
-				local dd = inst:FindFirstChildWhichIsA("DragDetector", true)
-				if dd and firesignal and dd.DragStart then firesignal(dd.DragStart, lp) end
-			end)
-			if i % 10 == 0 then log("  DragStart en " .. i .. "/" .. #lista) end
-		end
-		log("  DragStart en todas. Manteniendo acumuladas en la mano...")
-		local vueltas = 0
-		while acumulando do
-			vueltas = vueltas + 1
-			local destinoBase = posMano()
-			local vivas = 0
-			for i, inst in ipairs(lista) do
-				if inst.Parent then
-					vivas = vivas + 1
-					-- rejilla suave alrededor de la mano para que no se encimen en un punto
-					local col = (i - 1) % 6
-					local fila = math.floor((i - 1) / 6) % 6
-					local capa = math.floor((i - 1) / 36)
-					local offset = Vector3.new((col - 2.5) * 0.7, capa * 0.7, (fila - 2.5) * 0.7)
-					pcall(function()
-						inst:PivotTo(CFrame.new(destinoBase + offset))
-						local dd = inst:FindFirstChildWhichIsA("DragDetector", true)
-						if dd and firesignal and dd.DragContinue then firesignal(dd.DragContinue, lp) end
-					end)
-				end
-			end
-			if vueltas % 40 == 0 then
-				local shelf = 0
-				for _, inst in ipairs(lista) do
-					if inst.Parent and inst:GetAttribute("OnShelf") == true then shelf = shelf + 1 end
-				end
-				log(string.format("  manteniendo: %d vivas, %d siguen OnShelf=true (servidor)", vivas, shelf))
-			end
-			task.wait(0.05)
-		end
-		-- soltar: DragEnd en todas
-		local soltadas = 0
-		for _, inst in ipairs(lista) do
-			if inst.Parent then
-				pcall(function()
-					local dd = inst:FindFirstChildWhichIsA("DragDetector", true)
-					if dd and firesignal and dd.DragEnd then firesignal(dd.DragEnd, lp) end
-					for _, d in ipairs(inst:GetDescendants()) do
-						if d:IsA("BasePart") then
-							d.AssemblyLinearVelocity = Vector3.zero
-							d.AssemblyAngularVelocity = Vector3.zero
-						end
-					end
-				end)
-				soltadas = soltadas + 1
-			end
-		end
-		task.wait(0.5)
-		local shelf = 0
-		for _, inst in ipairs(lista) do
-			if inst.Parent and inst:GetAttribute("OnShelf") == true then shelf = shelf + 1 end
-		end
-		log(string.format("ACUMULAR EN MANO fin: solte %d, quedan OnShelf=true %d/%d", soltadas, shelf, #lista))
-		if btnMano then btnMano.Text = "🤲 ACUMULAR EN MANO" end
-	end)
-end
-btnMano = boton("🤲 ACUMULAR EN MANO", UDim2.new(0, 8, 1, -46), UDim2.new(1, -16, 0, 38), Color3.fromRGB(140, 60, 180), acumularEnMano)
+FloatBtn.MouseButton1Click:Connect(function()
+    Config.Active = not Config.Active
+    syncButtons()
+end)
 
-log("Cosechador listo. Radio " .. radio .. ". Solo Carrot con OnShelf=true (parcela).")
+-- Botones rápidos para Radio
+local RadMinus = Instance.new("TextButton")
+RadMinus.Size = UDim2.new(0.24, -4, 0, 30)
+RadMinus.Position = UDim2.new(0, 8, 0, 100)
+RadMinus.BackgroundColor3 = Color3.fromRGB(45, 52, 68)
+RadMinus.Text = "R -"
+RadMinus.TextColor3 = Color3.fromRGB(255, 255, 255)
+RadMinus.TextSize = 10
+RadMinus.Font = Enum.Font.GothamBold
+RadMinus.Parent = Panel
+Instance.new("UICorner", RadMinus).CornerRadius = UDim.new(0, 6)
+
+local RadPlus = Instance.new("TextButton")
+RadPlus.Size = UDim2.new(0.24, -4, 0, 30)
+RadPlus.Position = UDim2.new(0.24, 6, 0, 100)
+RadPlus.BackgroundColor3 = Color3.fromRGB(45, 52, 68)
+RadPlus.Text = "R +"
+RadPlus.TextColor3 = Color3.fromRGB(255, 255, 255)
+RadPlus.TextSize = 10
+RadPlus.Font = Enum.Font.GothamBold
+RadPlus.Parent = Panel
+Instance.new("UICorner", RadPlus).CornerRadius = UDim.new(0, 6)
+
+local FMinus = Instance.new("TextButton")
+FMinus.Size = UDim2.new(0.24, -4, 0, 30)
+FMinus.Position = UDim2.new(0.50, 4, 0, 100)
+FMinus.BackgroundColor3 = Color3.fromRGB(45, 52, 68)
+FMinus.Text = "F -"
+FMinus.TextColor3 = Color3.fromRGB(255, 255, 255)
+FMinus.TextSize = 10
+FMinus.Font = Enum.Font.GothamBold
+FMinus.Parent = Panel
+Instance.new("UICorner", FMinus).CornerRadius = UDim.new(0, 6)
+
+local FPlus = Instance.new("TextButton")
+FPlus.Size = UDim2.new(0.24, -4, 0, 30)
+FPlus.Position = UDim2.new(0.74, 2, 0, 100)
+FPlus.BackgroundColor3 = Color3.fromRGB(45, 52, 68)
+FPlus.Text = "F +"
+FPlus.TextColor3 = Color3.fromRGB(255, 255, 255)
+FPlus.TextSize = 10
+FPlus.Font = Enum.Font.GothamBold
+FPlus.Parent = Panel
+Instance.new("UICorner", FPlus).CornerRadius = UDim.new(0, 6)
+
+local function updateLabel()
+    UICountLabel.Text = string.format("Empujadas: %d | Radio: %d st | Fuerza: %d",
+        State.PushedCount, Config.ScanRadius, Config.PushForce)
+end
+
+RadMinus.MouseButton1Click:Connect(function() Config.ScanRadius = math.max(5, Config.ScanRadius - 2); updateLabel() end)
+RadPlus.MouseButton1Click:Connect(function() Config.ScanRadius = math.min(50, Config.ScanRadius + 2); updateLabel() end)
+FMinus.MouseButton1Click:Connect(function() Config.PushForce = math.max(8, Config.PushForce - 4); updateLabel() end)
+FPlus.MouseButton1Click:Connect(function() Config.PushForce = math.min(80, Config.PushForce + 4); updateLabel() end)
