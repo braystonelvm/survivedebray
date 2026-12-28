@@ -1,8 +1,8 @@
--- DEFENSA NOCTURNA (antes saltar.lua / ZOMBIE HUB MASTER V17.2)
--- Auto-reparación siempre activa + Widget naranja de desatasco manual.
+-- DEFENSA NOCTURNA (antes saltar.lua / ZOMBIE HUB MASTER V17.3)
+-- Auto-reparación + Botón Pánico + Zombies Sin Colisión (Caché 0.3s) + Respiro cada 5 zigzags.
 
 -- ==============================================================================
--- ZOMBIE HUB MASTER V17.2: AUTO-REPAIR + BOTÓN PÁNICO + AUTO-UNSTUCK + BLOATER ZIGZAG
+-- ZOMBIE HUB MASTER V17.3: AUTO-REPAIR + BOTÓN PÁNICO + RESPIRO + NOCOLLIDE CACHÉ
 -- ==============================================================================
 
 local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
@@ -60,13 +60,24 @@ local Config = {
     LateralDist = 25,
     MoveSpeed = 150,
     EvadeBloaters = true,
-    BloaterDangerDist = 20, -- Distancia reducida a 20 studs por defecto
-    BloaterRandomZigZag = true, -- Evasión activa en zigzag aleatorio
-    BloaterExtraCooldown = 1.0, -- 1 segundo adicional de retardo en volver
+    BloaterDangerDist = 20,
+    BloaterRandomZigZag = true,
+    BloaterExtraCooldown = 1.0,
     AutoRouteToWave = true,
 
     DepredadorBaseOvershoot = 5.0,
     DepredadorFarOvershoot = 25.0,
+
+    -- RESPIRO AUTOMÁTICO (CADA N ZIGZAGS)
+    BreatherEnabled = true,
+    BreatherEveryZigZags = 5,
+    BreatherDuration = 2.0,
+    BreatherRetreatDist = 25.0,
+
+    -- ZOMBIES SIN COLISIÓN (CACHÉ OPTIMIZADO 0.3s)
+    ZombieNoCollideEnabled = true,
+    ZombieNoCollideInterval = 0.3,
+    ZombieNoCollideRadius = 65,
 
     RetreatEnabled = true,
     LowHealthThreshold = 0.30,
@@ -119,6 +130,16 @@ local CycleState = {
     Status = "Normal",
     NotifiedRaid = false
 }
+
+local BreatherState = {
+    ZigZagCount = 0,
+    IsResting = false,
+    RestUntil = 0,
+    RestAnchor = nil
+}
+
+local ProcessedZombies = {}
+local SavedZombieCollide = {}
 
 local CurrentTarget = nil
 local TargetHighlight = nil
@@ -361,6 +382,67 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
+-- 1.6 ZOMBIES SIN COLISIÓN (CACHÉ OPTIMIZADO, 0.3s, CanTouch = true)
+-- ==============================================================================
+
+local function restoreZombieCollisions()
+    for part, origVal in pairs(SavedZombieCollide) do
+        if part and part.Parent then
+            pcall(function() part.CanCollide = origVal end)
+        end
+    end
+    table.clear(SavedZombieCollide)
+    table.clear(ProcessedZombies)
+end
+
+task.spawn(function()
+    while true do
+        task.wait(Config.ZombieNoCollideInterval)
+        if not Config.ZombieNoCollideEnabled then
+            if next(SavedZombieCollide) ~= nil or next(ProcessedZombies) ~= nil then
+                restoreZombieCollisions()
+            end
+            continue
+        end
+
+        local char, root = getCharacterParts()
+        if not root then continue end
+
+        local myPos = root.Position
+        local maxR = Config.ZombieNoCollideRadius
+        local folder = workspace:FindFirstChild("Characters") or workspace
+
+        for _, ent in ipairs(folder:GetChildren()) do
+            if not ProcessedZombies[ent] and ent:IsA("Model") and ent ~= char and not Players:GetPlayerFromCharacter(ent) then
+                local eRoot = ent:FindFirstChild("HumanoidRootPart") or ent.PrimaryPart
+                if eRoot and (eRoot.Position - myPos).Magnitude <= maxR then
+                    local hum = ent:FindFirstChildOfClass("Humanoid")
+                    if hum then
+                        ProcessedZombies[ent] = true
+                        for _, p in ipairs(ent:GetDescendants()) do
+                            if p:IsA("BasePart") then
+                                if SavedZombieCollide[p] == nil then
+                                    SavedZombieCollide[p] = p.CanCollide
+                                end
+                                p.CanCollide = false
+                                p.CanTouch = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        -- Limpiar referencias de zombies ya eliminados
+        for ent in pairs(ProcessedZombies) do
+            if not ent.Parent then
+                ProcessedZombies[ent] = nil
+            end
+        end
+    end
+end)
+
+-- ==============================================================================
 -- 2. DESATASCAMIENTO AUTOMÁTICO (LLANTAS + TRIPLE PIVOT)
 -- ==============================================================================
 
@@ -432,7 +514,7 @@ task.spawn(function()
             if car and seat then
                 local currentPos = (car.PrimaryPart and car.PrimaryPart.Position) or seat.Position
 
-                if Config.ZigZagEnabled and not IsInContingency and not CycleState.IsDay and not CycleState.IsBanditRaid then
+                if Config.ZigZagEnabled and not IsInContingency and not CycleState.IsDay and not CycleState.IsBanditRaid and not BreatherState.IsResting then
                     local movedDist = (Vector3.new(currentPos.X, 0, currentPos.Z) - Vector3.new(WatchdogState.LastPos.X, 0, WatchdogState.LastPos.Z)).Magnitude
 
                     if movedDist >= Config.MinMoveDistance then
@@ -458,7 +540,7 @@ task.spawn(function()
                 else
                     WatchdogState.LastPos = currentPos
                     WatchdogState.LastMoveTick = tick()
-                    WatchdogState.Status = "Inactivo / Pausado"
+                    WatchdogState.Status = BreatherState.IsResting and "En respiro (pausado)" or "Inactivo / Pausado"
                 end
             else
                 WatchdogState.LastMoveTick = tick()
@@ -779,6 +861,8 @@ local function startDynamicSectorTransition(newSector)
     TransitState.Waypoints = wps
     TransitState.Index = 1
     TransitState.TargetSector = newSector
+    BreatherState.IsResting = false
+    BreatherState.ZigZagCount = 0
     CurrentTarget = nil
     clearHighlight()
 
@@ -841,7 +925,7 @@ end
 task.spawn(function()
     while true do
         task.wait(0.15)
-        if Config.ZigZagEnabled and Config.AttackMode == "Depredador" and CurrentTarget and not IsInContingency and not TransitState.Active then
+        if Config.ZigZagEnabled and Config.AttackMode == "Depredador" and CurrentTarget and not IsInContingency and not TransitState.Active and not BreatherState.IsResting then
             local tPos = CurrentTarget:IsA("BasePart") and CurrentTarget.Position or select(1, CurrentTarget:GetBoundingBox()).Position
             if tPos then
                 local radialVec = Vector3.new(tPos.X - BaseCenter.X, 0, tPos.Z - BaseCenter.Z)
@@ -1123,8 +1207,8 @@ end)
 -- ==============================================================================
 
 local Window = Fluent:CreateWindow({
-    Title = "ZOMBIE HUB | MASTER V17.2",
-    SubTitle = "Auto-Repair + Botón Pánico + Sobrevive al Apocalipsis",
+    Title = "ZOMBIE HUB | MASTER V17.3",
+    SubTitle = "Auto-Repair + Pánico + Respiro + NoCollide Caché",
     TabWidth = 160,
     Size = UDim2.fromOffset(600, 520),
     Acrylic = false,
@@ -1149,6 +1233,10 @@ ZigZagToggleInstance = Tabs.Combat:AddToggle("ZigZagToggle", {
     Callback = function(v)
         Config.UserWantsAutoPilot = v
         Config.ZigZagEnabled = v
+        if not v then
+            BreatherState.IsResting = false
+            BreatherState.ZigZagCount = 0
+        end
     end
 })
 
@@ -1201,7 +1289,61 @@ Tabs.Combat:AddToggle("AutoRouteToggle", {
     Callback = function(v) Config.AutoRouteToWave = v end
 })
 
+Tabs.Combat:AddSection("Respiro Automático")
+
+Tabs.Combat:AddToggle("BreatherToggle", {
+    Title = "😮‍💨 Respiro (Retrocede y espera cada N zigzags)",
+    Description = "Retrocede hacia base, espera 2s y vuelve a atacar",
+    Default = true,
+    Callback = function(v)
+        Config.BreatherEnabled = v
+        if not v then
+            BreatherState.IsResting = false
+            BreatherState.ZigZagCount = 0
+        end
+    end
+})
+
+Tabs.Combat:AddSlider("BreatherEverySlider", {
+    Title = "Respiro: Cada cuántos zigzags",
+    Default = 5,
+    Min = 2,
+    Max = 15,
+    Rounding = 0,
+    Callback = function(v) Config.BreatherEveryZigZags = v end
+})
+
+Tabs.Combat:AddSlider("BreatherDurSlider", {
+    Title = "Respiro: Segundos de espera",
+    Default = 2,
+    Min = 1,
+    Max = 6,
+    Rounding = 1,
+    Callback = function(v) Config.BreatherDuration = v end
+})
+
+Tabs.Combat:AddSlider("BreatherDistSlider", {
+    Title = "Respiro: Retroceso hacia base (Studs)",
+    Default = 25,
+    Min = 10,
+    Max = 55,
+    Rounding = 0,
+    Callback = function(v) Config.BreatherRetreatDist = v end
+})
+
 -- PESTAÑA DEFENSA
+Tabs.Defense:AddSection("Zombies Sin Colisión (Caché Optimizado 0.3s)")
+
+Tabs.Defense:AddToggle("ZombieNoCollideToggle", {
+    Title = "👻 Zombies Sin Colisión (CanTouch = true)",
+    Description = "Caché por zombie cada 0.3s para evitar lag y hundimientos",
+    Default = true,
+    Callback = function(v)
+        Config.ZombieNoCollideEnabled = v
+        if not v then restoreZombieCollisions() end
+    end
+})
+
 Tabs.Defense:AddSection("Auto-Reparación con Martillo (Siempre Activa)")
 
 Tabs.Defense:AddToggle("AutoRepairToggle", {
@@ -1435,7 +1577,7 @@ local AutoPilotCorner = Instance.new("UICorner")
 AutoPilotCorner.CornerRadius = UDim.new(1, 0)
 AutoPilotCorner.Parent = AutoPilotBtn
 
--- Botón 3 (NUEVO): Desatascador de Emergencia (Naranja, 3 segundos y se apaga solo)
+-- Botón 3: Desatascador de Emergencia (Naranja, 3 segundos y se apaga solo)
 local PanicUnstuckBtn = Instance.new("TextButton")
 PanicUnstuckBtn.Size = UDim2.new(0, 48, 0, 48)
 PanicUnstuckBtn.Position = UDim2.new(0.04, 0, 0.56, 0)
@@ -1498,6 +1640,9 @@ local function updateButtonDisplay()
     elseif CycleState.IsDay then
         AutoPilotBtn.BackgroundColor3 = Color3.fromRGB(235, 190, 25)
         AutoPilotBtn.Text = "PAUSED\nDÍA"
+    elseif BreatherState.IsResting then
+        AutoPilotBtn.BackgroundColor3 = Color3.fromRGB(50, 160, 220)
+        AutoPilotBtn.Text = "😮‍💨\nREST"
     else
         AutoPilotBtn.BackgroundColor3 = Color3.fromRGB(30, 160, 70)
         AutoPilotBtn.Text = "⚡\nON"
@@ -1508,6 +1653,8 @@ local function toggleAutoPilot()
     if Config.UserWantsAutoPilot then
         Config.UserWantsAutoPilot = false
         Config.ZigZagEnabled = false
+        BreatherState.IsResting = false
+        BreatherState.ZigZagCount = 0
         pcall(function() ZigZagToggleInstance:SetValue(false) end)
         TransitState.Active = false
         applyBrake(1.0)
@@ -1522,6 +1669,8 @@ local function toggleAutoPilot()
         Config.UserWantsAutoPilot = true
         executeGroundRescue(function()
             Config.ZigZagEnabled = true
+            BreatherState.IsResting = false
+            BreatherState.ZigZagCount = 0
             pcall(function() ZigZagToggleInstance:SetValue(true) end)
             startDynamicSectorTransition(CurrentActiveSector)
         end)
@@ -1566,6 +1715,8 @@ UserInputService.InputBegan:Connect(function(input, gpe)
     if input.KeyCode == Enum.KeyCode.Nine or input.KeyCode == Enum.KeyCode.KeypadNine then
         Config.UserWantsAutoPilot = false
         Config.ZigZagEnabled = false
+        BreatherState.IsResting = false
+        BreatherState.ZigZagCount = 0
         pcall(function() ZigZagToggleInstance:SetValue(false) end)
         updateButtonDisplay()
         applyBrake(1.0)
@@ -1576,6 +1727,8 @@ UserInputService.InputBegan:Connect(function(input, gpe)
         clearHighlight()
         Config.UserWantsAutoPilot = false
         Config.ZigZagEnabled = false
+        BreatherState.IsResting = false
+        BreatherState.ZigZagCount = 0
         pcall(function() ZigZagToggleInstance:SetValue(false) end)
         updateButtonDisplay()
         applyBrake(1.0)
@@ -1615,10 +1768,17 @@ task.spawn(function()
             WatchdogState.IgnoredBrokenWheels
         ))
 
+        local breatherInfo = Config.BreatherEnabled
+            and (BreatherState.IsResting
+                and string.format("😮‍💨 Respiro (%.1fs)", math.max(0, BreatherState.RestUntil - tick()))
+                or string.format("Zigzags: %d/%d", BreatherState.ZigZagCount, Config.BreatherEveryZigZags))
+            or "OFF"
+
         DefenseStatusParagraph:SetDesc(string.format(
-            "Vida Vehículo: %.0f / %.0f (%.0f%%) [%s]\nAuto-Reparación: %s\nRetirada: %s | Modo: %s",
+            "Vida Vehículo: %.0f / %.0f (%.0f%%) [%s]\nAuto-Reparación: %s | %s\nRetirada: %s | Modo: %s",
             DefenseState.CurrentHP, DefenseState.MaxHP, DefenseState.HPRatio * 100, DefenseState.Source,
             RepairState.Status,
+            breatherInfo,
             Config.RetreatEnabled and "🟢 ON" or "🔴 OFF",
             DefenseState.IsRetreating and "🛡️ Retirada (-30)" or (TransitState.Active and "🚗 Enrutando" or "⚔️ " .. Config.AttackMode)
         ))
@@ -1642,11 +1802,23 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 11. MOTOR CINÉTICO: COMBATE, EVASIÓN ZIGZAG PRO Y RESGUARDO EN ESQUINA
+-- 11. MOTOR CINÉTICO: COMBATE, RESPIRO, EVASIÓN ZIGZAG PRO Y RESGUARDO
 -- ==============================================================================
 
 local depredadorDir = 1
 local lastDepredadorSwitch = tick()
+
+local function registerZigZagAndCheckBreather(targetPos, roadLen, targetSize)
+    if not Config.BreatherEnabled or DefenseState.IsRetreating then return end
+    BreatherState.ZigZagCount = BreatherState.ZigZagCount + 1
+    if BreatherState.ZigZagCount >= Config.BreatherEveryZigZags then
+        BreatherState.ZigZagCount = 0
+        BreatherState.IsResting = true
+        BreatherState.RestUntil = tick() + Config.BreatherDuration
+        local hLen = math.max(25, math.max(targetSize.X, targetSize.Z) * 0.45)
+        BreatherState.RestAnchor = targetPos - (roadLen * (hLen + Config.BreatherRetreatDist))
+    end
+end
 
 RunService.Heartbeat:Connect(function()
     local _, root, hum = getCharacterParts()
@@ -1704,6 +1876,29 @@ RunService.Heartbeat:Connect(function()
         return
     end
 
+    -- MODO RESPIRO: retrocede un poco hacia base y espera 2s antes de volver
+    if BreatherState.IsResting then
+        if tick() >= BreatherState.RestUntil then
+            BreatherState.IsResting = false
+            BreatherState.RestAnchor = nil
+        else
+            local anchor = BreatherState.RestAnchor
+            if anchor then
+                local diff = anchor - root.Position
+                local horiz = Vector3.new(diff.X, 0, diff.Z)
+                if horiz.Magnitude > 6.0 then
+                    local vel = horiz.Unit * math.min(Config.RetreatSpeed, Config.MoveSpeed)
+                    root.AssemblyLinearVelocity = Vector3.new(vel.X, root.AssemblyLinearVelocity.Y, vel.Z)
+                else
+                    root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+                end
+            else
+                root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+            end
+            return
+        end
+    end
+
     local targetPos = nil
     local targetSize = Vector3.new(60, 10, 60)
 
@@ -1739,14 +1934,17 @@ RunService.Heartbeat:Connect(function()
             if depredadorDir == 1 and carAlong >= (reachAway - 3.5) then
                 depredadorDir = -1
                 lastDepredadorSwitch = tick()
+                registerZigZagAndCheckBreather(targetPos, roadLen, targetSize)
             elseif depredadorDir == -1 and carAlong <= -(reachBase - 3.5) then
                 depredadorDir = 1
                 lastDepredadorSwitch = tick()
+                registerZigZagAndCheckBreather(targetPos, roadLen, targetSize)
             end
 
             if tick() - lastDepredadorSwitch >= 3.2 then
                 depredadorDir = -depredadorDir
                 lastDepredadorSwitch = tick()
+                registerZigZagAndCheckBreather(targetPos, roadLen, targetSize)
             end
 
             local tDist = (depredadorDir == 1) and reachAway or -reachBase
@@ -1763,8 +1961,10 @@ RunService.Heartbeat:Connect(function()
             local carAlong = (root.Position - targetPos):Dot(roadLen)
             if depredadorDir == 1 and carAlong >= (reachAway - 3.5) then
                 depredadorDir = -1
+                registerZigZagAndCheckBreather(targetPos, roadLen, targetSize)
             elseif depredadorDir == -1 and carAlong <= -(reachBase - 3.5) then
                 depredadorDir = 1
+                registerZigZagAndCheckBreather(targetPos, roadLen, targetSize)
             end
 
             local tDist = (depredadorDir == 1) and reachAway or -reachBase
@@ -1802,8 +2002,8 @@ RunService.Heartbeat:Connect(function()
 end)
 
 Fluent:Notify({
-    Title = "ZOMBIE HUB MASTER V17.2",
-    Content = "Auto-reparación siempre activa + botón naranja de desatasco (3s) listos.",
+    Title = "ZOMBIE HUB MASTER V17.3",
+    Content = "Zombies sin colisión (caché 0.3s) y Respiro cada 5 zigzags listos.",
     Duration = 4
 })
 
