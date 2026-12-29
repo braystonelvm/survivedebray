@@ -1,8 +1,8 @@
--- DEFENSA NOCTURNA (antes saltar.lua / ZOMBIE HUB MASTER V17.3)
--- Auto-reparación + Botón Pánico + Zombies Sin Colisión (Caché 0.3s) + Respiro cada 5 zigzags.
+-- DEFENSA NOCTURNA (antes saltar.lua / ZOMBIE HUB MASTER V17.4)
+-- Auto-Gasolina Nocturna (<=200st, fuera de base, hasta 90%) + Auto-Repair + Pánico + Respiro + NoCollide Caché
 
 -- ==============================================================================
--- ZOMBIE HUB MASTER V17.3: AUTO-REPAIR + BOTÓN PÁNICO + RESPIRO + NOCOLLIDE CACHÉ
+-- ZOMBIE HUB MASTER V17.4: AUTO-GASOLINA + AUTO-REPAIR + RESPIRO + NOCOLLIDE
 -- ==============================================================================
 
 local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
@@ -74,6 +74,14 @@ local Config = {
     BreatherDuration = 2.0,
     BreatherRetreatDist = 25.0,
 
+    -- AUTO-GASOLINA NOCTURNA (SOLO FUERA DE BASE, SIN LAG)
+    AutoFuelEnabled = true,
+    FuelCheckInterval = 5.0,     -- Revisa el nivel cada 5 segundos
+    FuelLowPct = 30,             -- Si baja de 30% empieza a buscar (configurable)
+    FuelTargetPct = 90,          -- Llena hasta 90% (configurable)
+    FuelScanRadius = 200,        -- Escaneo máximo 200 studs
+    FuelApproachDist = 8.0,      -- Se acerca a 8 studs antes de enviarla al FuelHitbox
+
     -- ZOMBIES SIN COLISIÓN (CACHÉ OPTIMIZADO 0.3s)
     ZombieNoCollideEnabled = true,
     ZombieNoCollideInterval = 0.3,
@@ -122,6 +130,18 @@ local RepairState = {
     IsRepairing = false,
     NotifiedMissingHammer = false,
     Status = "Fuera del auto"
+}
+
+local FuelState = {
+    IsSeekingFuel = false,
+    CurrentFuel = 250,
+    MaxFuel = 250,
+    FuelPct = 100,
+    TargetCan = nil,
+    TargetPart = nil,
+    RoadWp = nil,
+    LastSendTick = 0,
+    Status = "Tanque OK"
 }
 
 local CycleState = {
@@ -177,8 +197,18 @@ local AutoEatState = {
 local PickUpRemote = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Interaction"):WaitForChild("PickUpItem")
 
 -- ==============================================================================
--- 1. DETECCIÓN DE SALUD Y JUGADOR
+-- 1. DETECCIÓN DE SALUD, POSICIÓN Y JUGADOR
 -- ==============================================================================
+
+local function flatDist(a, b)
+    local dx = a.X - b.X
+    local dz = a.Z - b.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function isInsideBase(pos)
+    return flatDist(pos, BaseCenter) <= BASE_FORBIDDEN_RADIUS
+end
 
 local function getCharacterParts()
     local char = lp.Character
@@ -300,6 +330,185 @@ local function getTruckHealth(truck)
     local ratio = (foundMax > 0) and (foundHP / foundMax) or 1.0
     return foundHP, foundMax, ratio, src
 end
+
+-- ==============================================================================
+-- 1.4 AUTO-GASOLINA NOCTURNA (CADA 5s, <=200st, FUERA DE BASE, HASTA 90%)
+-- ==============================================================================
+
+local function getTruckFuelInfo(truck)
+    if not truck then return 250, 250, 100 end
+    local f = truck:GetAttribute("Fuel")
+    local mf = truck:GetAttribute("MaxFuel") or 250
+    if type(f) == "number" and mf > 0 then
+        return f, mf, math.clamp(math.floor((f / mf) * 100), 0, 100)
+    end
+    local config = truck:FindFirstChild("Configuration", true) or truck:FindFirstChild("Config", true)
+    if config then
+        f = config:GetAttribute("Fuel") or config:GetAttribute("Gas")
+        mf = config:GetAttribute("MaxFuel") or config:GetAttribute("MaxGas") or 250
+        if type(f) == "number" and mf > 0 then
+            return f, mf, math.clamp(math.floor((f / mf) * 100), 0, 100)
+        end
+    end
+    return 250, 250, 100
+end
+
+local function getFuelReceptor(truck, seat)
+    if truck then
+        local hitboxes = truck:FindFirstChild("Hitboxes")
+        local fuelHitbox = hitboxes and hitboxes:FindFirstChild("FuelHitbox")
+        if fuelHitbox and fuelHitbox:IsA("BasePart") then
+            return fuelHitbox, fuelHitbox.Position
+        end
+        local body = truck:FindFirstChild("Body")
+        local gasCap = body and body:FindFirstChild("GasCap", true)
+        if gasCap and gasCap:IsA("BasePart") then
+            return gasCap, gasCap.Position
+        end
+    end
+    local refCF = (seat and seat.CFrame) or CFrame.new()
+    return seat, (refCF * CFrame.new(-2.10, 0.75, 8.28)).Position
+end
+
+local function isRealFuelCan(entity)
+    if not entity or not entity.Parent then return false end
+    if tostring(entity:GetAttribute("ItemType") or "") == "Fuel" or (entity.Name == "Fuel" and entity:IsA("Model")) then
+        return (entity:FindFirstChild("ItemDrag", true) or entity:FindFirstChildWhichIsA("DragDetector", true)) ~= nil
+    end
+    return false
+end
+
+local function findNearestFuelOutsideBase(myPos, maxRadius)
+    local dropped = workspace:FindFirstChild("DroppedItems")
+    if not dropped then return nil, nil end
+
+    local bestEntity, bestPart, shortest = nil, nil, maxRadius
+    for _, item in ipairs(dropped:GetChildren()) do
+        if isRealFuelCan(item) then
+            local part = item:IsA("BasePart") and item or (item.PrimaryPart or item:FindFirstChildWhichIsA("BasePart", true))
+            if part and not isInsideBase(part.Position) then
+                local d = flatDist(part.Position, myPos)
+                if d <= shortest then
+                    shortest = d
+                    bestEntity = item
+                    bestPart = part
+                end
+            end
+        end
+    end
+    return bestEntity, bestPart
+end
+
+local function sendFuelToTruckZHUB(entity, mainPart, receptorPart, targetPos)
+    if not entity or not entity.Parent or not mainPart or not mainPart.Parent then return end
+    if entity:IsA("Model") then
+        for _, p in ipairs(entity:GetDescendants()) do
+            if p:IsA("BasePart") then p.Anchored = false end
+        end
+    elseif entity:IsA("BasePart") then
+        entity.Anchored = false
+    end
+
+    local targetCF = CFrame.new(targetPos)
+    if entity:IsA("Model") then entity:PivotTo(targetCF) else mainPart.CFrame = targetCF end
+    mainPart.AssemblyLinearVelocity = Vector3.zero
+    mainPart.AssemblyAngularVelocity = Vector3.zero
+
+    if firetouchinterest and receptorPart then
+        pcall(function()
+            firetouchinterest(mainPart, receptorPart, 0)
+            firetouchinterest(mainPart, receptorPart, 1)
+        end)
+    end
+end
+
+-- Monitor ligero cada 5 segundos (solo de noche, fuera de base)
+task.spawn(function()
+    while true do
+        task.wait(Config.FuelCheckInterval)
+        local truck, seat = getCurrentVehicle()
+        if not truck or not seat then
+            FuelState.IsSeekingFuel = false
+            FuelState.TargetCan = nil
+            FuelState.TargetPart = nil
+            FuelState.RoadWp = nil
+            FuelState.Status = "Fuera del auto"
+            continue
+        end
+
+        local f, mf, pct = getTruckFuelInfo(truck)
+        FuelState.CurrentFuel, FuelState.MaxFuel, FuelState.FuelPct = f, mf, pct
+
+        -- Solo funciona de noche y con AutoFuel activado
+        if not Config.AutoFuelEnabled or CycleState.IsDay or CycleState.IsBanditRaid then
+            FuelState.IsSeekingFuel = false
+            FuelState.TargetCan = nil
+            FuelState.TargetPart = nil
+            FuelState.RoadWp = nil
+            FuelState.Status = string.format("%d%% (%s)", pct, CycleState.IsDay and "Solo noche" or "OFF")
+            continue
+        end
+
+        if FuelState.IsSeekingFuel then
+            if pct >= Config.FuelTargetPct then
+                FuelState.IsSeekingFuel = false
+                FuelState.TargetCan = nil
+                FuelState.TargetPart = nil
+                FuelState.RoadWp = nil
+                FuelState.Status = string.format("Lleno (%d%%). Atacando.", pct)
+            else
+                -- Verificar si sigue existiendo bidón fuera de base
+                local _, root = getCharacterParts()
+                if root and (not FuelState.TargetCan or not FuelState.TargetCan.Parent or not FuelState.TargetPart or not FuelState.TargetPart.Parent or isInsideBase(FuelState.TargetPart.Position)) then
+                    local nextCan, nextPart = findNearestFuelOutsideBase(root.Position, Config.FuelScanRadius)
+                    if nextCan and nextPart then
+                        FuelState.TargetCan = nextCan
+                        FuelState.TargetPart = nextPart
+                        FuelState.Status = string.format("Buscando gasolina (%d%% -> %d%%)", pct, Config.FuelTargetPct)
+                    else
+                        FuelState.IsSeekingFuel = false
+                        FuelState.TargetCan = nil
+                        FuelState.TargetPart = nil
+                        FuelState.RoadWp = nil
+                        FuelState.Status = string.format("Sin gasolina cerca (%d%%)", pct)
+                    end
+                end
+            end
+        else
+            if pct < Config.FuelLowPct then
+                local _, root = getCharacterParts()
+                if root then
+                    local can, part = findNearestFuelOutsideBase(root.Position, Config.FuelScanRadius)
+                    if can and part then
+                        FuelState.IsSeekingFuel = true
+                        FuelState.TargetCan = can
+                        FuelState.TargetPart = part
+                        FuelState.RoadWp = nil
+                        -- Si la gasolina está lejos, usar el nodo perimetral más cercano como paso por pista
+                        local distCan = flatDist(root.Position, part.Position)
+                        if distCan > 55 then
+                            local bestNode, bestScore = nil, math.huge
+                            for _, node in ipairs(PERIMETER_NODES) do
+                                local dMe = flatDist(root.Position, node.Pos)
+                                local dCan = flatDist(node.Pos, part.Position)
+                                if dMe < distCan and dCan < distCan and (dMe + dCan) < bestScore then
+                                    bestScore = dMe + dCan
+                                    bestNode = node.Pos
+                                end
+                            end
+                            FuelState.RoadWp = bestNode
+                        end
+                        FuelState.Status = string.format("Yendo a gasolina (%d%% -> %d%%)", pct, Config.FuelTargetPct)
+                    else
+                        FuelState.Status = string.format("Bajo (%d%%), sin bidones fuera de base", pct)
+                    end
+                end
+            else
+                FuelState.Status = string.format("OK (%d%% / %.0f/%.0f)", pct, f, mf)
+            end
+        end
+    end
+end)
 
 -- ==============================================================================
 -- 1.5 AUTO-REPARACIÓN SIEMPRE ACTIVA AL SUBIR A CUALQUIER AUTO
@@ -433,7 +642,6 @@ task.spawn(function()
             end
         end
 
-        -- Limpiar referencias de zombies ya eliminados
         for ent in pairs(ProcessedZombies) do
             if not ent.Parent then
                 ProcessedZombies[ent] = nil
@@ -478,7 +686,6 @@ local function executeTriplePivot(car, seat)
         end
     end
 
-    -- Paso 1: Salto y retroceso
     local cf1 = car:GetPivot()
     local look1 = cf1.LookVector
     local flatLook = Vector3.new(look1.X, 0, look1.Z)
@@ -489,14 +696,12 @@ local function executeTriplePivot(car, seat)
     zeroVelocity()
     task.wait(0.1)
 
-    -- Paso 2: Enderezar chasis en el aire
     local cf2 = car:GetPivot()
     local targetPos2 = cf2.Position + Vector3.new(0, 4.5, 0)
     car:PivotTo(CFrame.lookAt(targetPos2, targetPos2 + flatLook))
     zeroVelocity()
     task.wait(0.1)
 
-    -- Paso 3: Consolidar en superficie
     local cf3 = car:GetPivot()
     local targetPos3 = cf3.Position + Vector3.new(0, 5.0, 0)
     car:PivotTo(CFrame.lookAt(targetPos3, targetPos3 + flatLook))
@@ -925,7 +1130,7 @@ end
 task.spawn(function()
     while true do
         task.wait(0.15)
-        if Config.ZigZagEnabled and Config.AttackMode == "Depredador" and CurrentTarget and not IsInContingency and not TransitState.Active and not BreatherState.IsResting then
+        if Config.ZigZagEnabled and Config.AttackMode == "Depredador" and CurrentTarget and not IsInContingency and not TransitState.Active and not BreatherState.IsResting and not FuelState.IsSeekingFuel then
             local tPos = CurrentTarget:IsA("BasePart") and CurrentTarget.Position or select(1, CurrentTarget:GetBoundingBox()).Position
             if tPos then
                 local radialVec = Vector3.new(tPos.X - BaseCenter.X, 0, tPos.Z - BaseCenter.Z)
@@ -1207,8 +1412,8 @@ end)
 -- ==============================================================================
 
 local Window = Fluent:CreateWindow({
-    Title = "ZOMBIE HUB | MASTER V17.3",
-    SubTitle = "Auto-Repair + Pánico + Respiro + NoCollide Caché",
+    Title = "ZOMBIE HUB | MASTER V17.4",
+    SubTitle = "Auto-Gasolina + Auto-Repair + Respiro + NoCollide",
     TabWidth = 160,
     Size = UDim2.fromOffset(600, 520),
     Acrylic = false,
@@ -1236,6 +1441,7 @@ ZigZagToggleInstance = Tabs.Combat:AddToggle("ZigZagToggle", {
         if not v then
             BreatherState.IsResting = false
             BreatherState.ZigZagCount = 0
+            FuelState.IsSeekingFuel = false
         end
     end
 })
@@ -1332,6 +1538,41 @@ Tabs.Combat:AddSlider("BreatherDistSlider", {
 })
 
 -- PESTAÑA DEFENSA
+Tabs.Defense:AddSection("Auto-Gasolina Nocturna (Fuera de Base, Sin Lag)")
+
+Tabs.Defense:AddToggle("AutoFuelToggle", {
+    Title = "⛽ Auto-Gasolina Nocturna (<=200st -> FuelHitbox)",
+    Description = "Revisa cada 5s de noche. Ignora todo dentro de la base.",
+    Default = true,
+    Callback = function(v)
+        Config.AutoFuelEnabled = v
+        if not v then
+            FuelState.IsSeekingFuel = false
+            FuelState.TargetCan = nil
+            FuelState.TargetPart = nil
+            FuelState.RoadWp = nil
+        end
+    end
+})
+
+Tabs.Defense:AddSlider("FuelLowSlider", {
+    Title = "Buscar Gasolina si Baja de (%)",
+    Default = 30,
+    Min = 10,
+    Max = 75,
+    Rounding = 0,
+    Callback = function(v) Config.FuelLowPct = v end
+})
+
+Tabs.Defense:AddSlider("FuelTargetSlider", {
+    Title = "Llenar Gasolina Hasta (%)",
+    Default = 90,
+    Min = 50,
+    Max = 100,
+    Rounding = 0,
+    Callback = function(v) Config.FuelTargetPct = v end
+})
+
 Tabs.Defense:AddSection("Zombies Sin Colisión (Caché Optimizado 0.3s)")
 
 Tabs.Defense:AddToggle("ZombieNoCollideToggle", {
@@ -1540,7 +1781,6 @@ ScreenGui.Name = "ZombieHubMasterFloat"
 ScreenGui.ResetOnSpawn = false
 if gethui then ScreenGui.Parent = gethui() else ScreenGui.Parent = lp:WaitForChild("PlayerGui") end
 
--- Botón 1: Menú Fluent
 local FloatBtn = Instance.new("ImageButton")
 FloatBtn.Size = UDim2.new(0, 48, 0, 48)
 FloatBtn.Position = UDim2.new(0.04, 0, 0.72, 0)
@@ -1549,10 +1789,7 @@ FloatBtn.Image = "rbxassetid://10723415903"
 FloatBtn.Active = true
 FloatBtn.Draggable = true
 FloatBtn.Parent = ScreenGui
-
-local UICorner = Instance.new("UICorner")
-UICorner.CornerRadius = UDim.new(1, 0)
-UICorner.Parent = FloatBtn
+Instance.new("UICorner", FloatBtn).CornerRadius = UDim.new(1, 0)
 
 local isWindowOpen = true
 FloatBtn.MouseButton1Click:Connect(function()
@@ -1560,7 +1797,6 @@ FloatBtn.MouseButton1Click:Connect(function()
     Window.Root.Visible = isWindowOpen
 end)
 
--- Botón 2: Auto-Piloto Flotante
 local AutoPilotBtn = Instance.new("TextButton")
 AutoPilotBtn.Size = UDim2.new(0, 48, 0, 48)
 AutoPilotBtn.Position = UDim2.new(0.04, 0, 0.64, 0)
@@ -1572,12 +1808,8 @@ AutoPilotBtn.Font = Enum.Font.GothamBold
 AutoPilotBtn.Active = true
 AutoPilotBtn.Draggable = true
 AutoPilotBtn.Parent = ScreenGui
+Instance.new("UICorner", AutoPilotBtn).CornerRadius = UDim.new(1, 0)
 
-local AutoPilotCorner = Instance.new("UICorner")
-AutoPilotCorner.CornerRadius = UDim.new(1, 0)
-AutoPilotCorner.Parent = AutoPilotBtn
-
--- Botón 3: Desatascador de Emergencia (Naranja, 3 segundos y se apaga solo)
 local PanicUnstuckBtn = Instance.new("TextButton")
 PanicUnstuckBtn.Size = UDim2.new(0, 48, 0, 48)
 PanicUnstuckBtn.Position = UDim2.new(0.04, 0, 0.56, 0)
@@ -1589,10 +1821,7 @@ PanicUnstuckBtn.Font = Enum.Font.GothamBold
 PanicUnstuckBtn.Active = true
 PanicUnstuckBtn.Draggable = true
 PanicUnstuckBtn.Parent = ScreenGui
-
-local PanicCorner = Instance.new("UICorner")
-PanicCorner.CornerRadius = UDim.new(1, 0)
-PanicCorner.Parent = PanicUnstuckBtn
+Instance.new("UICorner", PanicUnstuckBtn).CornerRadius = UDim.new(1, 0)
 
 PanicUnstuckBtn.MouseButton1Click:Connect(function()
     if PanicUnstuckRunning then return end
@@ -1640,6 +1869,9 @@ local function updateButtonDisplay()
     elseif CycleState.IsDay then
         AutoPilotBtn.BackgroundColor3 = Color3.fromRGB(235, 190, 25)
         AutoPilotBtn.Text = "PAUSED\nDÍA"
+    elseif FuelState.IsSeekingFuel then
+        AutoPilotBtn.BackgroundColor3 = Color3.fromRGB(220, 120, 20)
+        AutoPilotBtn.Text = "⛽\nFUEL"
     elseif BreatherState.IsResting then
         AutoPilotBtn.BackgroundColor3 = Color3.fromRGB(50, 160, 220)
         AutoPilotBtn.Text = "😮‍💨\nREST"
@@ -1655,6 +1887,7 @@ local function toggleAutoPilot()
         Config.ZigZagEnabled = false
         BreatherState.IsResting = false
         BreatherState.ZigZagCount = 0
+        FuelState.IsSeekingFuel = false
         pcall(function() ZigZagToggleInstance:SetValue(false) end)
         TransitState.Active = false
         applyBrake(1.0)
@@ -1681,7 +1914,6 @@ end
 AutoPilotBtn.MouseButton1Click:Connect(toggleAutoPilot)
 Tabs.Combat:AddButton({ Title = "⚡ TOGGLE AUTO-PILOTO (ON / OFF)", Callback = toggleAutoPilot })
 
--- Control por Teclado
 local function getCompleteObject(target)
     if not target then return nil end
     local current = target
@@ -1717,6 +1949,7 @@ UserInputService.InputBegan:Connect(function(input, gpe)
         Config.ZigZagEnabled = false
         BreatherState.IsResting = false
         BreatherState.ZigZagCount = 0
+        FuelState.IsSeekingFuel = false
         pcall(function() ZigZagToggleInstance:SetValue(false) end)
         updateButtonDisplay()
         applyBrake(1.0)
@@ -1729,6 +1962,7 @@ UserInputService.InputBegan:Connect(function(input, gpe)
         Config.ZigZagEnabled = false
         BreatherState.IsResting = false
         BreatherState.ZigZagCount = 0
+        FuelState.IsSeekingFuel = false
         pcall(function() ZigZagToggleInstance:SetValue(false) end)
         updateButtonDisplay()
         applyBrake(1.0)
@@ -1775,12 +2009,12 @@ task.spawn(function()
             or "OFF"
 
         DefenseStatusParagraph:SetDesc(string.format(
-            "Vida Vehículo: %.0f / %.0f (%.0f%%) [%s]\nAuto-Reparación: %s | %s\nRetirada: %s | Modo: %s",
-            DefenseState.CurrentHP, DefenseState.MaxHP, DefenseState.HPRatio * 100, DefenseState.Source,
+            "Vida: %.0f/%.0f (%.0f%%) | Gas: %s\nAuto-Reparación: %s | %s\nModo: %s",
+            DefenseState.CurrentHP, DefenseState.MaxHP, DefenseState.HPRatio * 100,
+            FuelState.Status,
             RepairState.Status,
             breatherInfo,
-            Config.RetreatEnabled and "🟢 ON" or "🔴 OFF",
-            DefenseState.IsRetreating and "🛡️ Retirada (-30)" or (TransitState.Active and "🚗 Enrutando" or "⚔️ " .. Config.AttackMode)
+            FuelState.IsSeekingFuel and "⛽ Yendo a gasolina" or (DefenseState.IsRetreating and "🛡️ Retirada (-30)" or (TransitState.Active and "🚗 Enrutando" or "⚔️ " .. Config.AttackMode))
         ))
 
         HordeStatusParagraph:SetDesc(string.format(
@@ -1802,7 +2036,7 @@ task.spawn(function()
 end)
 
 -- ==============================================================================
--- 11. MOTOR CINÉTICO: COMBATE, RESPIRO, EVASIÓN ZIGZAG PRO Y RESGUARDO
+-- 11. MOTOR CINÉTICO: GASOLINA RÁPIDA, COMBATE, RESPIRO Y RESGUARDO
 -- ==============================================================================
 
 local depredadorDir = 1
@@ -1847,6 +2081,54 @@ RunService.Heartbeat:Connect(function()
 
     -- CASO 3: Combate nocturno normal
     if not Config.ZigZagEnabled or IsInContingency then return end
+
+    -- PRIORIDAD RÁPIDA: AUTO-GASOLINA NOCTURNA (RUTA POR PISTA -> 8 STUDS -> FUELHITBOX)
+    if Config.AutoFuelEnabled and FuelState.IsSeekingFuel then
+        local car, seat = getCurrentVehicle()
+        local can, part = FuelState.TargetCan, FuelState.TargetPart
+        if car and seat and can and can.Parent and part and part.Parent and not isInsideBase(part.Position) then
+            local targetPos = FuelState.RoadWp or part.Position
+            local diff = targetPos - root.Position
+            local horiz = Vector3.new(diff.X, 0, diff.Z)
+
+            if FuelState.RoadWp and horiz.Magnitude <= 18.0 then
+                FuelState.RoadWp = nil
+            elseif (not FuelState.RoadWp) and flatDist(root.Position, part.Position) <= Config.FuelApproachDist then
+                -- Enviar bidón al FuelHitbox y verificar el nuevo porcentaje
+                if (tick() - FuelState.LastSendTick) >= 0.25 then
+                    FuelState.LastSendTick = tick()
+                    local receptor, rPos = getFuelReceptor(car, seat)
+                    sendFuelToTruckZHUB(can, part, receptor, rPos)
+                    local f, mf, pct = getTruckFuelInfo(car)
+                    FuelState.CurrentFuel, FuelState.MaxFuel, FuelState.FuelPct = f, mf, pct
+                    if pct >= Config.FuelTargetPct then
+                        FuelState.IsSeekingFuel = false
+                        FuelState.TargetCan = nil
+                        FuelState.TargetPart = nil
+                        FuelState.RoadWp = nil
+                        FuelState.Status = string.format("Lleno (%d%%). Atacando.", pct)
+                    else
+                        local nextCan, nextPart = findNearestFuelOutsideBase(root.Position, Config.FuelScanRadius)
+                        FuelState.TargetCan = nextCan
+                        FuelState.TargetPart = nextPart
+                        if not nextCan then
+                            FuelState.IsSeekingFuel = false
+                            FuelState.Status = string.format("Sin más gasolina (%d%%)", pct)
+                        end
+                    end
+                end
+            elseif horiz.Magnitude > 1.0 then
+                local vel = horiz.Unit * Config.MoveSpeed
+                root.AssemblyLinearVelocity = Vector3.new(vel.X, root.AssemblyLinearVelocity.Y, vel.Z)
+            end
+            return
+        else
+            FuelState.IsSeekingFuel = false
+            FuelState.TargetCan = nil
+            FuelState.TargetPart = nil
+            FuelState.RoadWp = nil
+        end
+    end
 
     if TransitState.Active then
         local wp = TransitState.Waypoints[TransitState.Index]
@@ -2002,8 +2284,8 @@ RunService.Heartbeat:Connect(function()
 end)
 
 Fluent:Notify({
-    Title = "ZOMBIE HUB MASTER V17.3",
-    Content = "Zombies sin colisión (caché 0.3s) y Respiro cada 5 zigzags listos.",
+    Title = "ZOMBIE HUB MASTER V17.4",
+    Content = "Auto-Gasolina Nocturna (<=200st, fuera de base, hasta 90%) integrada.",
     Duration = 4
 })
 
