@@ -1,5 +1,5 @@
 -- ==============================================================================
--- SOLO GASOLINERAS HUB (AUTO-ESCANEO <= 500 STUDS + VUELO/NOCLIP NUCLEAR)
+-- SOLO GASOLINERAS HUB V2 (<= 620 STUDS + FILTRO ANTI-REVIVIR ROBUX)
 -- ==============================================================================
 
 local Fluent = loadstring(game:HttpGet("https://github.com/dawid-scripts/Fluent/releases/latest/download/main.lua"))()
@@ -25,11 +25,11 @@ local State = {
     Paused = false,
     NoclipEnabled = false,
     CurrentStatus = "Inactivo. Pulsa PLAY para escanear e iniciar.",
-    MaxRadiusFromCenter = 500,  -- Solo gasolineras a <= 500 studs del centro
+    MaxRadiusFromCenter = 620,  -- Subido a 620 studs por defecto
     GasFlySpeed = 128,          -- Misma velocidad del script nuclear
     GasStationStop = 4.0,       -- 4s por parada
     RetreatDist = 20,           -- Retroceso de 20 studs entre parada 1 y 2
-    GasStations = {},           -- Caché de posiciones detectadas: { {pos=Vector3, prompt=ProximityPrompt} }
+    GasStations = {},           -- Caché de posiciones detectadas
     LoopThread = nil
 }
 
@@ -182,12 +182,25 @@ local function flyMoveTo(targetPos, speed, stopDistance)
 end
 
 -- ==============================================================================
--- 2. ESCÁNER AUTOMÁTICO DE GASOLINERAS (RADIO <= 500 STUDS DEL CENTRO)
+-- 2. FILTRO ESTRICTO DE SURTIDORES (NUNCA DISPARA REVIVIR / COMPRAR ROBUX)
 -- ==============================================================================
 
 local function isGasPrompt(prompt)
     if not prompt or not prompt:IsA("ProximityPrompt") then return false end
     local text = ((prompt.ObjectText or "") .. " " .. (prompt.ActionText or "")):lower()
+
+    -- Bloquear explícitamente cualquier prompt de revivir, vendaje o compra con Robux
+    if text:find("reviv", 1, true)
+        or text:find("robux", 1, true)
+        or text:find("vendaje", 1, true)
+        or text:find("bandage", 1, true)
+        or text:find("comprar", 1, true)
+        or text:find("buy", 1, true)
+        or text:find("curar", 1, true)
+        or text:find("heal", 1, true) then
+        return false
+    end
+
     return text:find("gas", 1, true)
         or text:find("fuel", 1, true)
         or text:find("surtidor", 1, true)
@@ -202,7 +215,6 @@ local function scanGasStations()
         if not pos then return end
         if flatDist(pos, CENTER) > State.MaxRadiusFromCenter then return end
 
-        -- Evitar duplicados muy cercanos (< 10 studs)
         for _, existing in ipairs(found) do
             if (existing.pos - pos).Magnitude < 10 then
                 return
@@ -227,7 +239,6 @@ local function scanGasStations()
         end
     end
 
-    -- Respaldo: escanear todos los ProximityPrompts del mapa por si están fuera de un tile "Gas Station"
     if #found == 0 then
         for _, d in ipairs(workspace:GetDescendants()) do
             if d:IsA("ProximityPrompt") then
@@ -236,7 +247,6 @@ local function scanGasStations()
         end
     end
 
-    -- Ordenar de la más cercana a la más lejana del centro
     table.sort(found, function(a, b)
         return flatDist(a.pos, CENTER) < flatDist(b.pos, CENTER)
     end)
@@ -246,11 +256,11 @@ local function scanGasStations()
 end
 
 -- ==============================================================================
--- 3. INTERACCIÓN CON SURTIDORES (MÉTODO NUCLEAR)
+-- 3. INTERACCIÓN CON SURTIDORES (CON FILTRO ESTRICTO)
 -- ==============================================================================
 
 local function interactWithGasPump(stationPos, cachedPrompt)
-    if cachedPrompt and cachedPrompt.Parent and cachedPrompt:IsA("ProximityPrompt") then
+    if cachedPrompt and cachedPrompt.Parent and isGasPrompt(cachedPrompt) then
         cachedPrompt.HoldDuration = 0
         cachedPrompt.RequiresLineOfSight = false
         cachedPrompt.MaxActivationDistance = 50
@@ -258,10 +268,11 @@ local function interactWithGasPump(stationPos, cachedPrompt)
             pcall(function() fireproximityprompt(cachedPrompt) end)
             pcall(function() fireproximityprompt(cachedPrompt, 0) end)
         end
+        return
     end
 
     for _, prompt in ipairs(workspace:GetDescendants()) do
-        if prompt:IsA("ProximityPrompt") then
+        if prompt:IsA("ProximityPrompt") and isGasPrompt(prompt) then
             local pos = partPos(prompt.Parent)
             if pos and (pos - stationPos).Magnitude <= 28 then
                 prompt.HoldDuration = 0
@@ -293,8 +304,8 @@ end)
 -- ==============================================================================
 
 local Window = Fluent:CreateWindow({
-    Title = "SOLO GASOLINERAS HUB | <= 500 STUDS",
-    SubTitle = "Auto-Escaneo + Vuelo/Noclip Nuclear",
+    Title = "SOLO GASOLINERAS HUB | <= 620 STUDS",
+    SubTitle = "Auto-Escaneo + Filtro Anti-Revivir",
     TabWidth = 155,
     Size = UDim2.fromOffset(500, 380),
     Acrylic = false,
@@ -459,7 +470,7 @@ Tabs.Main:AddButton({
 
 Tabs.Settings:AddSlider("RadiusSlider", {
     Title = "Radio máximo desde el centro (Studs)",
-    Default = 500,
+    Default = 620,
     Min = 150,
     Max = 1500,
     Rounding = 0,
