@@ -1,41 +1,68 @@
-local lp = game:GetService("Players").LocalPlayer
-local truck = workspace:FindFirstChild("Structures") and workspace.Structures:FindFirstChild("Truck")
-local out = {}
-local function log(s) table.insert(out, s) end
+local Players = game:GetService("Players")
+local lp = Players.LocalPlayer
 
-if truck then
-    log("=== ATRIBUTOS EN DESCENDIENTES DE TRUCK ===")
-    for _, d in ipairs(truck:GetDescendants()) do
-        for k, v in pairs(d:GetAttributes()) do
-            local kl = k:lower()
-            if kl:find("hp") or kl:find("health") or kl:find("durab") or kl:find("vida") or kl:find("dmg") or kl:find("damage") then
-                log(d:GetFullName() .. " | " .. k .. " = " .. tostring(v))
+-- Devuelve el Truck exacto en el que estás sentado (o el más cercano si estás a pie)
+local function getMyTruck()
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+    -- 1. Si estás sentado, sube desde el asiento hasta el modelo Truck real
+    if hum and hum.SeatPart and hum.SeatPart:IsA("VehicleSeat") then
+        local current = hum.SeatPart
+        while current and current ~= workspace do
+            if current:IsA("Model") and current.Parent and current.Parent.Name == "Structures" then
+                return current
             end
+            current = current.Parent
         end
-        if (d:IsA("NumberValue") or d:IsA("IntValue")) then
-            local nl = d.Name:lower()
-            if nl:find("hp") or nl:find("health") or nl:find("durab") or nl:find("vida") then
-                log(d:GetFullName() .. " (" .. d.ClassName .. ") = " .. tostring(d.Value))
+    end
+
+    -- 2. Si estás a pie, elige el Truck más cercano de los 2 que hay
+    local structs = workspace:FindFirstChild("Structures")
+    if not structs or not root then return nil end
+
+    local bestTruck, minDist = nil, math.huge
+    for _, m in ipairs(structs:GetChildren()) do
+        if m:IsA("Model") and m.Name == "Truck" then
+            local seat = m:FindFirstChild("DriveSeat") or m:FindFirstChildWhichIsA("VehicleSeat", true)
+            if seat then
+                local d = (seat.Position - root.Position).Magnitude
+                if d < minDist then
+                    minDist = d
+                    bestTruck = m
+                end
             end
         end
     end
-else
-    log("No se encontró Workspace.Structures.Truck")
+    return bestTruck
 end
 
-local pg = lp:FindFirstChild("PlayerGui")
-if pg then
-    log("=== TEXTOS EN PLAYERGUI CON HP/HEALTH/TRUCK/CAR ===")
-    for _, g in ipairs(pg:GetDescendants()) do
-        if g:IsA("TextLabel") and g.Visible and g.Text ~= "" then
-            local n = g:GetFullName():lower()
-            if n:find("truck") or n:find("car") or n:find("vehic") or n:find("health") or n:find("hp") then
-                log(g:GetFullName() .. " => '" .. g.Text .. "'")
-            end
+-- Lee la vida real desde MockHumanoid
+local function getTruckHP(truck)
+    if not truck then return 0, 2500, 0 end
+    local mock = truck:FindFirstChild("MockHumanoid", true)
+    if mock then
+        local hp = mock:GetAttribute("Health") or 2500
+        local maxHp = mock:GetAttribute("MaxHealth") or 2500
+        local pct = math.floor((hp / math.max(maxHp, 1)) * 100)
+        return hp, maxHp, pct
+    end
+    return 0, 2500, 0
+end
+
+-- Prueba rápida: lista los 2 camiones con su posición y vida real
+local structs = workspace:FindFirstChild("Structures")
+if structs then
+    local idx = 0
+    for _, m in ipairs(structs:GetChildren()) do
+        if m:IsA("Model") and m.Name == "Truck" then
+            idx = idx + 1
+            local hp, maxHp, pct = getTruckHP(m)
+            local seat = m:FindFirstChild("DriveSeat")
+            local pos = seat and seat.Position or Vector3.zero
+            print(string.format("[Truck #%d] HP: %d / %d (%d%%) | Pos: (%.1f, %.1f, %.1f)",
+                idx, hp, maxHp, pct, pos.X, pos.Y, pos.Z))
         end
     end
 end
-
-local txt = table.concat(out, "\n")
-if setclipboard then setclipboard(txt) elseif toclipboard then toclipboard(txt) end
-print(txt)
